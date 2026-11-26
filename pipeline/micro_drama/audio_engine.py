@@ -4,17 +4,16 @@ Generates multi-voice character dialogue, timing markers, and procedural ambient
 """
 
 import os
-import asyncio
 import subprocess
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Tuple
 import edge_tts
 
 from pipeline.micro_drama.models import (
     MicroDramaScript,
     DialogueLine,
     SubtitleCue,
-    AudioClip,
     ComposedAudio,
+    OUTRO_SECONDS,
 )
 
 # Character voice profile mapping
@@ -112,7 +111,7 @@ class AudioEngine:
             "ffmpeg",
             "-y",
             "-f", "lavfi",
-            "-i", f"anullsrc=r=44100:cl=stereo",
+            "-i", "anullsrc=r=44100:cl=stereo",
             "-t", str(max(duration_sec, 0.05)),
             "-c:a", "pcm_s16le",
             output_path,
@@ -183,12 +182,11 @@ class AudioEngine:
 
         dialogue_duration = current_time
 
-        # Add CTA outro pause (extra 4.5 seconds for visual CTA card & freeze)
-        outro_sec = 4.5
+        # Add CTA outro pause (visual CTA card & freeze)
+        outro_sec = OUTRO_SECONDS
         outro_pause = os.path.join(self.work_dir, "outro_silence.wav")
         self._create_silence(outro_sec, outro_pause)
         clip_files.append((outro_pause, outro_sec))
-        total_duration = dialogue_duration + outro_sec
 
         # Concat dialogue clips using ffmpeg concat demuxer
         concat_list_file = os.path.join(self.work_dir, "concat_dialogue.txt")

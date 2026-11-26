@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -11,6 +11,21 @@ from embedding.data_loading import DEFAULT_ENCODE_BATCH_SIZE, EMBEDDING_DIM
 
 DEFAULT_MODEL = "jinaai/jina-embeddings-v5-text-small"
 TASKS = ("retrieval", "text-matching", "clustering", "classification")
+
+
+@runtime_checkable
+class TextEncoder(Protocol):
+    """What a chunk index needs from an encoder.
+
+    Declaring the seam as a Protocol means ``vector_index`` does not import this
+    module: any object with these members works, including a test fake.
+    """
+
+    dimension: int
+
+    def encode_query(self, query: str) -> np.ndarray: ...
+
+    def encode_documents(self, documents: Sequence[str]) -> np.ndarray: ...
 
 
 class JinaTextEncoder:

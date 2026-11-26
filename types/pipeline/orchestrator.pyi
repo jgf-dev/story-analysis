@@ -1,33 +1,14 @@
-from _typeshed import Incomplete
-
 from __future__ import annotations
-import json
-import logging
-from typing import List, Dict, Any, Optional
-from collections import Counter
-from pipeline.schemas import (
-    RawStory,
-    ProcessedStory,
-    SafetyVerdict,
-    QualityTier,
-    HeatLevel
-)
-from pipeline.profiler import StoryProfiler
-from pipeline.dedup import StoryDeduplicator
-from pipeline.quality import StoryQualityScorer
-from pipeline.tagging import StoryTaxonomyTagger
-from pipeline.tts_prioritizer import TTSPrioritizer
-from pipeline.embeddings import VectorIndex
 
-logger: Logger
+from _typeshed import Incomplete
+from typing import Any, Dict, List
+
+from pipeline.dedup import StoryDeduplicator
+from pipeline.schemas import ProcessedStory, RawStory
 
 
 class PipelineOrchestrator:
     deduplicator: StoryDeduplicator
-    profiler: StoryProfiler
-    quality_scorer: StoryQualityScorer
-    tagger: StoryTaxonomyTagger
-    tts_prioritizer: TTSPrioritizer
 
     def __init__(self, near_dup_threshold: float = 0.80) -> Incomplete: ...
 

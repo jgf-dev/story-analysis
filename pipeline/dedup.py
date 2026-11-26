@@ -3,12 +3,18 @@
 from __future__ import annotations
 import hashlib
 import re
-from typing import Dict, List, Set, Tuple, Optional
+from dataclasses import dataclass
+from typing import Any, Dict, List, Set, Tuple
 
 
 def compute_exact_hash(text: str) -> str:
-    """Compute normalized SHA-256 hash ignoring casing and whitespace variations."""
-    normalized = re.sub(r"\s+", " ", text.lower().strip())
+    """Compute the normalized SHA-256 digest of a story body.
+
+    The single owner of the digest contract: casing and any run of whitespace
+    collapse to a single space before hashing. ``insights.corpus_prep`` calls
+    this so the batch and streaming catalogues produce identical digests.
+    """
+    normalized = " ".join(text.lower().split())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -71,51 +77,63 @@ class MinHashSignature:
         return round(matches / len(sig_a), 4)
 
 
+@dataclass(frozen=True)
+class DedupDecision:
+    """The answer to "is this Story canonical?".
+
+    Carries the exact hash across the seam so callers never need to reach into
+    the deduplicator's private maps to recover it.
+    """
+
+    is_canonical: bool
+    cluster_id: str | None
+    similarity: float
+    exact_hash: str
+
+
 class StoryDeduplicator:
     """Orchestrates exact deduplication and near-duplicate clustering."""
 
     def __init__(self, near_dup_threshold: float = 0.80):
         self.near_dup_threshold = near_dup_threshold
-        self.exact_hash_map: Dict[str, str] = {}  # hash -> canonical_id
-        self.cluster_signatures: Dict[str, Tuple[List[int], Set[str]]] = {}  # canonical_id -> (sig, shingles)
-        self.clusters: Dict[str, List[str]] = {}  # canonical_id -> [member_ids]
+        self._exact_hash_map: Dict[str, str] = {}  # hash -> canonical_id
+        self._cluster_signatures: Dict[str, Tuple[List[int], Set[str]]] = {}
+        self._clusters: Dict[str, List[str]] = {}  # canonical_id -> [member_ids]
 
-    def process_story(
-        self,
-        story_id: str,
-        text: str,
-        quality_score: float = 0.0
-    ) -> Tuple[bool, Optional[str], float]:
-        """
-        Evaluate story for deduplication.
-        Returns: (is_canonical, cluster_id, similarity_score)
+    def process_story(self, story_id: str, text: str) -> DedupDecision:
+        """Evaluate one story for deduplication.
+
+        Canonical selection is first-seen: the earliest arrival in a duplicate
+        cluster is its canonical Story. Quality-ranked selection is a separate,
+        deliberate change (STO-1248), so this signature no longer offers a
+        quality score it would ignore.
         """
         exact_h = compute_exact_hash(text)
 
         # 1. Exact duplicate check
-        if exact_h in self.exact_hash_map:
-            canonical_id = self.exact_hash_map[exact_h]
-            self.clusters.setdefault(canonical_id, []).append(story_id)
-            return False, canonical_id, 1.0
+        if exact_h in self._exact_hash_map:
+            canonical_id = self._exact_hash_map[exact_h]
+            self._clusters.setdefault(canonical_id, []).append(story_id)
+            return DedupDecision(False, canonical_id, 1.0, exact_h)
 
         # 2. Near-duplicate check using MinHash + Jaccard verification
         shingles = generate_shingles(text, k=4)
         sig = MinHashSignature.compute(shingles)
 
-        for canonical_id, (can_sig, can_shingles) in self.cluster_signatures.items():
+        for canonical_id, (can_sig, can_shingles) in self._cluster_signatures.items():
             est_sim = MinHashSignature.similarity(sig, can_sig)
             # If MinHash indicates potential match, verify with exact Jaccard
             if est_sim >= (self.near_dup_threshold - 0.10):
                 exact_sim = jaccard_similarity(shingles, can_shingles)
                 if exact_sim >= self.near_dup_threshold:
-                    self.clusters.setdefault(canonical_id, []).append(story_id)
-                    return False, canonical_id, exact_sim
+                    self._clusters.setdefault(canonical_id, []).append(story_id)
+                    return DedupDecision(False, canonical_id, exact_sim, exact_h)
 
         # 3. New unique cluster canonical
-        self.exact_hash_map[exact_h] = story_id
-        self.cluster_signatures[story_id] = (sig, shingles)
-        self.clusters[story_id] = [story_id]
-        return True, story_id, 0.0
+        self._exact_hash_map[exact_h] = story_id
+        self._cluster_signatures[story_id] = (sig, shingles)
+        self._clusters[story_id] = [story_id]
+        return DedupDecision(True, story_id, 0.0, exact_h)
 
     @staticmethod
     def extract_series_metadata(title: str) -> Dict[str, Any]:

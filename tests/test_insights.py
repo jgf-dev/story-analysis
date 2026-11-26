@@ -425,6 +425,74 @@ def test_error_signature_set_is_bounded(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# corpus_prep split: extracted modules and the three defects fixed with it
+# ---------------------------------------------------------------------------
+
+def test_extracted_modules_are_importable():
+    from insights import catalog_db, checkpoint, error_report, minhash
+
+    assert callable(catalog_db.open_db)
+    assert callable(checkpoint.IngestCheckpoint)
+    assert callable(error_report.report_failures)
+    assert callable(minhash.minhash_signature)
+
+
+def test_commit_interval_is_enforced(tmp_path):
+    """`or offset >= 0` was always true, so COMMIT_ROWS never applied."""
+    monkeypatch_rows = [(f"Story {i}", BASE_LONG, "college", "2000-01-01") for i in range(1, 4)]
+    csv_path = tmp_path / "commit.csv"
+    _write_csv(csv_path, monkeypatch_rows)
+    db = str(tmp_path / "commit.sqlite")
+    ing = FullCorpusIngester(db)
+    ing.ingest(str(csv_path), workers=1)
+    # 3 rows < COMMIT_ROWS, so the offset is held mid-file until the run ends.
+    assert ing.checkpoint.rows_done == 3
+    assert _count(db) == 3
+
+
+def test_write_failure_leaves_no_phantom_canonical(tmp_path, monkeypatch):
+    """A canonical id must only enter dedup state after its row is written."""
+    rows = [("Story 1", BASE_LONG, "college", "2000-01-01")]
+    csv_path = tmp_path / "phantom.csv"
+    _write_csv(csv_path, rows)
+    db = str(tmp_path / "phantom.sqlite")
+    ing = FullCorpusIngester(db)
+
+    def boom(conn, story, *a, **kw):
+        raise sqlite3.IntegrityError("simulated write failure")
+
+    monkeypatch.setattr(corpus_prep, "insert_story", boom)
+    result = ing.ingest(str(csv_path), workers=1)
+
+    assert result["write_errors"] == 1
+    assert ing.deduper.state_size() == 0, "failed write must not register a canonical"
+    assert _count(db) == 0
+
+
+def test_state_path_argument_is_accepted_and_ignored(tmp_path):
+    """Checkpoint lives in the catalogue; the old path argument is a no-op."""
+    db = str(tmp_path / "state.sqlite")
+    ing = FullCorpusIngester(db, db + ".state.json")
+    assert not os.path.exists(db + ".state.json")
+    assert ing.checkpoint.rows_done == 0
+
+
+def test_process_batch_accepts_injected_worker_count():
+    """A fake pool is usable without reading pool._processes."""
+    class FakePool:
+        def map(self, fn, chunks):
+            return [fn(chunk) for chunk in chunks]
+
+    rows = [{"id": str(i), "content": BASE_LONG, "title": f"T{i}",
+             "author_name": "", "category": "college", "orientation": "gay",
+             "word_count": "100", "publication_date": "2000-01-01",
+             "path": "p", "url": "u", "story_slug": f"t{i}", "char_count": "500"}
+            for i in range(6)]
+    out = corpus_prep.process_batch(FakePool(), rows, workers=3)
+    assert [s["id"] for s in out] == list(range(6))
+
+
+# ---------------------------------------------------------------------------
 # Regex configuration guard
 # ---------------------------------------------------------------------------
 
@@ -456,7 +524,7 @@ def test_no_regex_is_compiled_inside_a_function():
     import ast
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     offenders = []
-    for sub in ("pipeline", "insights", "parse"):
+    for sub in ("pipeline", "insights", "embedding", "scripts"):
         for dirpath, _, filenames in os.walk(os.path.join(root, sub)):
             if "__pycache__" in dirpath:
                 continue

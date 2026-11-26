@@ -33,11 +33,11 @@ artifacts (`data/`, `*.sqlite*`, `*.parquet`) are gitignored.
 | Dense vectors | `faiss-gpu-cuvs` (`IndexFlatIP`), `torch`, `transformers`, `peft` |
 | Classic ML | `scikit-learn` (`TfidfVectorizer`, `TruncatedSVD`, `MiniBatchKMeans`) |
 | Storage | SQLite catalogue (WAL), zlib blobs, Parquet shards, JSON/npz artifacts |
-| External | Elasticsearch (`story_text_plain_v2`), `unstructured-transform-client` |
+| External | Elasticsearch (`story_text_plain_v2`) |
 | Audio/video | `edge-tts`, `ffmpeg`/`ffprobe`, `pillow`, DejaVu fonts |
 | Web | `flask` (local only, `127.0.0.1`) |
 | Env / packaging | **Flox** (`.flox/env/manifest.toml`), `uv` (`uv.lock`), `bun` (stub `package.json`) |
-| Quality | `pytest` (103 tests), `ruff` |
+| Quality | `pytest` (141 tests), `ruff` |
 
 ### High-Level Architecture
 
@@ -103,7 +103,8 @@ story-analysis/
 │   ├── tagging.py               # Trope/archetype/setting/POV/heat taxonomy
 │   ├── tts_prioritizer.py       # Candidate ranking, SSML chunking, voice profile
 │   ├── embeddings.py            # Pure-Python TF-IDF vector index (no LLM)
-│   ├── orchestrator.py          # Wires the per-story chain; audit report
+│   ├── catalog_row.py           # Catalog Row adapter: normalize_row + analyze_story
+│   ├── orchestrator.py          # Composes analyze_story + dedup; audit report
 │   ├── cli.py                   # Batch CLI → JSONL/JSON outputs
 │   └── micro_drama/             # Story → social video (README: undocumented)
 │       ├── models.py            # MicroDramaScript, DialogueLine, SubtitleCue
@@ -113,7 +114,11 @@ story-analysis/
 │       ├── video_compositor.py  # ffmpeg 9:16 + burn-in subs
 │       └── pipeline_runner.py   # End-to-end + batch manifest
 ├── insights/                    # Full-corpus platform (JGF-12)
-│   ├── corpus_prep.py           # Streaming CSV → SQLite, MinHash LSH, checkpoint
+│   ├── corpus_prep.py           # Streaming CSV → SQLite loop (composes the four below)
+│   ├── minhash.py               # MinHash signatures + banded LSH dedup
+│   ├── catalog_db.py            # SQLite schema and row writer
+│   ├── checkpoint.py            # Resumable byte-offset checkpoint
+│   ├── error_report.py          # Bounded failure accounting
 │   ├── analysis.py              # Dashboards/trends over the catalogue
 │   ├── semantic.py              # TF-IDF + SVD + KMeans topic clusters
 │   ├── ner.py                   # Deterministic lexicon NER + combo search
@@ -126,14 +131,13 @@ story-analysis/
 │   ├── data_loading.py          # Streaming Parquet/JSONL readers
 │   ├── vector_index.py          # ChunkVectorIndex (IndexFlatIP cosine)
 │   ├── text_encoder.py          # JinaTextEncoder (query/document prompts)
-│   ├── search_engine.py         # ChunkSearchEngine (query → hits)
-│   └── search.py                # CLI entrypoint + re-export facade
-├── parse/parse.py               # unstructured Transform API client (not wired in)
+│   ├── search_engine.py         # search_chunks (query → encoder → index)
+│   └── search.py                # CLI entrypoint (main); no re-export facade
 ├── scripts/
 │   ├── ingest.sh                # pipefail wrapper + zero-rows guard
 │   ├── measure_safety.py        # Safety verdict distribution harness
 │   └── elasticsearch/decompress_reindex.py  # base64+zlib → plaintext reindex
-├── tests/                       # 4 modules, 103 tests
+├── tests/                       # 5 modules, 141 tests
 ├── samples/                     # sample_stories.json, 200-chunk JSONL sample
 ├── docs/                        # Specifications + this architecture doc
 ├── analysis_outputs/            # Vector-search review (SUMMARY/RISKS/status)
@@ -214,12 +218,9 @@ per slice **into a staging directory**, publishing only after all slices finish
 (`recover_published_directory`). At query time `data_loading.iter_embedding_batches` streams
 shards, `vector_index.ChunkVectorIndex` L2-normalises into `faiss.IndexFlatIP`,
 `text_encoder.JinaTextEncoder` encodes queries (Jina v5 `query`/`document` prompts), and
-`search_engine.ChunkSearchEngine` returns ranked `(story_id, chunk_index, score)`.
-
-#### `parse/parse.py`—documents
-
-Thin wrapper over `unstructured-transform-client` (parse/extract/poll). **Not wired into the
-pipeline**; tracked as a coverage gap (STO-1250).
+`search_engine.search_chunks` returns ranked `(story_id, chunk_index, score)` and owns the
+single index/encoder dimension check. The encoder seam is the `TextEncoder` Protocol, so
+`vector_index` never imports `text_encoder`.
 
 ### Entry Points
 
@@ -355,7 +356,7 @@ the HTML template is inlined in `BASE`.
 ### Testing and Verification
 
 ```bash
-# Run the suite (103 tests)
+# Run the suite (141 tests)
 python -m pytest tests/ -q
 # Lint changed files only
 python -m ruff check <files>
@@ -375,7 +376,7 @@ Test modules: `tests/test_pipeline.py` (profiler/safety precision/quality/dedup/
 
 Runtime (`pyproject.toml`): `dotenv`, `edge-tts`, `elasticsearch`, `faiss-gpu-cuvs`, `flask`,
 `numpy[cuda,gpu]`, `orjson`, `pandas`, `peft`, `pillow`, `pyarrow`, `scikit-learn`, `torch`,
-`transformers`, `unstructured-transform-client`. Dev group: `pylance`, `pyrefly`, `pytest`,
+`transformers`. Dev group: `pylance`, `pyrefly`, `pytest`,
 `ruff`. System packages and the activation hook come from `.flox/env/manifest.toml`
 (`python3`, `uv`, `bun`, `nodejs`, CUDA builds of `faiss`/`numpy`/`transformers`).
 
@@ -408,6 +409,18 @@ These are accurate as of this document; treat the code as authoritative:
 - `pipeline/micro_drama/` is absent from the README tree.
 - `README.md`/`COMMENTS.md` describe "GPU-accelerated FAISS"; the search index is a CPU
   `faiss.IndexFlatIP` (no GPU transfer in the query path). See `analysis_outputs/RISKS.md`.
-- `ProcessedStory.exact_hash` is effectively the row id: `orchestrator.py` looks up
-  `exact_hash_map` by `clean_text` (not a hash), so the lookup misses and falls back to
-  `raw.id` (tracked as STO-1248).
+
+**Resolved** (kept for history): `ProcessedStory.exact_hash` used to be the row id because
+`orchestrator.py` looked up the private `exact_hash_map` by `clean_text` against a
+hash-keyed map. `pipeline.dedup.DedupDecision` now carries the digest across the seam and
+`exact_hash` is the 64-hex normalised SHA-256.
+
+### Frozen embedding export
+
+The Elasticsearch embedding endpoint is no longer reachable. `data/chunks/part-00..03.parquet`
+are a frozen, local-only, gitignored snapshot (~3.7 GB) and are the only source for
+`python -m embedding.search`; they cannot be regenerated. `embedding/get_chuncks.py`,
+`embedding/get_vectors.py` and `scripts/elasticsearch/decompress_reindex.py` can no longer
+run, and `ES_URL`/`ES_API_KEY` is dead configuration. Those files are archived in a later
+step (see `docs/plans/architecture-deepening/plan.md`, step 4). Use `--sample` or
+`--max-vectors` for offline verification.

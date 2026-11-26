@@ -1,23 +1,22 @@
 """Automated quality evaluation and multi-dimensional scoring rubric."""
 
 from __future__ import annotations
-import math
 import re
-from typing import Dict, List, Any
-from pipeline.schemas import QualityBreakdown, QualityTier
+from typing import List
+from pipeline.schemas import QualityBreakdown, QualityTier, StoryMetrics
 
 
 class StoryQualityScorer:
     """Evaluates narrative structure, prose richness, pacing, formatting, and TTS suitability."""
 
     @classmethod
-    def evaluate(cls, text: str, metrics: Dict[str, Any]) -> QualityBreakdown:
-        word_count = metrics.get("word_count", 0)
-        paragraph_count = metrics.get("paragraph_count", 0)
-        avg_sentence_len = metrics.get("avg_sentence_len", 0.0)
-        dialogue_ratio = metrics.get("dialogue_ratio", 0.0)
-        sensory_density = metrics.get("sensory_density", 0.0)
-        ttr = metrics.get("ttr", 0.0)
+    def evaluate(cls, text: str, metrics: StoryMetrics) -> QualityBreakdown:
+        word_count = metrics.word_count
+        paragraph_count = metrics.paragraph_count
+        avg_sentence_len = metrics.avg_sentence_len
+        dialogue_ratio = metrics.dialogue_ratio
+        sensory_density = metrics.sensory_density
+        ttr = metrics.ttr
 
         penalties: List[str] = []
 

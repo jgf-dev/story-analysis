@@ -8,10 +8,10 @@ for user batch approval before social posting.
 import os
 import json
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, Any, List, Optional
 
-from pipeline.micro_drama.models import MicroDramaScript, ComposedAudio
+from pipeline.micro_drama.models import MicroDramaScript
 from pipeline.micro_drama.script_adapter import ScriptAdapter
 from pipeline.micro_drama.audio_engine import AudioEngine
 from pipeline.micro_drama.caption_styler import CaptionStyler
@@ -73,45 +73,43 @@ class MicroDramaPipeline:
         """
         Drafts platform-tailored post captions, hashtags, and CTA copy
         for Instagram, Bluesky, and X.
+
+        Hashtags and CTA come from the script, so a Cabin script is not
+        published with EnemiesToLovers tags or an "uncut" CTA it never declared.
         """
         micro_ig = self.handles["micro_drama_ig"]
         micro_x = self.handles["micro_drama_x"]
         proj_a_ig = self.handles["project_a_ig"]
         proj_a_x = self.handles["project_a_x"]
 
+        script_tags = " ".join(f"#{tag}" for tag in script.tags)
+        hashtags = ["#PinnedAndTackled", "#ProjectA", *[f"#{tag}" for tag in script.tags]]
+
         # Instagram & Bluesky caption format
         ig_caption = (
             f"\"{script.hook_first_line}\"\n\n"
-            f"When tension breaks between rivals... {script.cliffhanger_line}\n\n"
-            f"🎧 Listen to Chapter 1 uncut & uncensored on Project A.\n"
-            f"🔗 Tap the link in our bio to claim VIP early access!\n\n"
+            f"{script.cliffhanger_line}\n\n"
+            f"🎧 {script.cta_text}\n"
+            f"🔗 {script.cta_subtext}\n\n"
             f"Follow @{micro_ig.lstrip('@')} for daily romantic micro-dramas.\n"
             f"Destination app: @{proj_a_ig.lstrip('@')}\n\n"
-            f"#PinnedAndTackled #ProjectA #{script.trope.replace(' ', '').replace('•', ' #')} "
-            f"#AudioDrama #RomanceTok #EnemiesToLovers #Storytime"
+            f"#PinnedAndTackled #ProjectA {script_tags}"
         )
 
         # X (Twitter) punchy short caption
         x_caption = (
             f"\"{script.hook_first_line}\"\n\n"
             f"{script.cliffhanger_line}\n\n"
-            f"Listen to Chapter 1 UNCUT on Project A ({proj_a_x}).\n"
+            f"{script.cta_text} ({proj_a_x}).\n"
             f"Link in bio 🔗\n\n"
-            f"#{script.trope.replace(' ', '').replace('•', ' #')} #AudioRomance"
+            f"{script_tags}"
         )
 
         return {
             "instagram_and_bluesky": ig_caption,
             "x_twitter": x_caption,
-            "cta_link_text": "Listen to Chapter 1 Uncut (Link in Bio)",
-            "hashtags": [
-                "#PinnedAndTackled",
-                "#ProjectA",
-                "#AudioDrama",
-                "#RomanceTok",
-                "#EnemiesToLovers",
-                "#BillionaireRomance",
-            ],
+            "cta_link_text": script.cta_text,
+            "hashtags": hashtags,
             "target_handles": {
                 "micro_drama_instagram": micro_ig,
                 "micro_drama_bluesky": self.handles["micro_drama_bluesky"],
@@ -125,17 +123,21 @@ class MicroDramaPipeline:
         self,
         story_data: Dict[str, Any],
         sub_dir: Optional[str] = None,
+        cast: Optional[str] = None,
     ) -> MicroDramaResult:
         """
         Executes adaptation, neural TTS generation, subtitle creation,
         and vertical video rendering for a story concept.
+
+        ``cast`` names a canned sample cast (see ``samples/micro_drama_casts.json``);
+        omit it for a story adapted from its own text.
         """
         story_id = story_data.get("id", "custom_story")
         work_dir = os.path.join(self.output_dir, sub_dir or story_id)
         os.makedirs(work_dir, exist_ok=True)
 
         # 1. Adapt story concept to structured micro-drama script
-        script = self.script_adapter.adapt_story(story_data)
+        script = self.script_adapter.adapt_story(story_data, cast=cast)
 
         # 2. Synthesize multi-voice audio with Edge TTS + procedural ambient drone
         audio_engine = AudioEngine(work_dir=work_dir)
@@ -227,12 +229,14 @@ async def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="Micro-Dramas Content Pipeline CLI")
-    parser.add_argument("--story-id", default="raw_story_007_micro_drama", help="Story ID to process")
+    parser.add_argument("--story-id", required=True, help="Story ID to process")
+    parser.add_argument("--cast", default=None,
+                        help="Canned sample cast name (elevator|cabin|hospital)")
     parser.add_argument("--output-dir", default="data/output/micro_dramas", help="Output directory")
     args = parser.parse_args()
 
     pipeline = MicroDramaPipeline(output_dir=args.output_dir)
-    res = await pipeline.process_story({"id": args.story_id})
+    res = await pipeline.process_story({"id": args.story_id}, cast=args.cast)
     print(f"Micro-drama video generated: {res.video_path}")
     print(f"Duration: {res.duration_sec}s | Size: {res.file_size_bytes} bytes")
 

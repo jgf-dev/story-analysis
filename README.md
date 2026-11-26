@@ -35,22 +35,17 @@ story-analysis/
 │   └── ui.py              # Internal web UI
 │
 ├── embedding/             # Vector embedding and search
-│   ├── data.py            # Test embedding data
 │   ├── data_loading.py    # Streaming Parquet shard and JSONL sample readers
-│   ├── faiss_demo.py      # FAISS vector search demonstration
-│   ├── get_chuncks.py     # Chunk extraction utilities
-│   ├── get_vectors.py     # Vector generation utilities
-│   ├── search.py          # Production Faiss chunk search CLI and facade
-│   ├── search_engine.py   # End-to-end query -> encoder -> index search engine
+│   ├── export_utils.py    # Atomic staged publish + crash recovery
+│   ├── search.py          # Production Faiss chunk search CLI
+│   ├── search_engine.py   # search_chunks(query -> encoder -> index)
 │   ├── text_encoder.py    # Jina v5 query and document text encoder
 │   └── vector_index.py    # Faiss exact cosine-similarity chunk index
 │
-├── parse/                 # Document parsing
-│   └── parse.py           # Unstructured document parsing client
-│
 ├── scripts/               # Operational scripts
 │   ├── ingest.sh          # Full-corpus ingestion wrapper
-│   └── measure_safety.py  # Safety filter measurement and analysis
+│   ├── measure_safety.py  # Safety filter measurement and analysis
+│   └── archived/          # Unreachable ES export scripts (frozen snapshot)
 │
 ├── tests/                 # Test suite
 │   ├── test_insights.py   # Tests for insights module
@@ -192,13 +187,17 @@ cp .env.example .env
 # Edit .env with your API keys
 ```
 
-Required keys:
+API keys (none are required for the offline vector-search sample path):
 
 - `HYDRA_DB_API_KEY`: Database API key
 - `ES_HOST`: Elasticsearch host URL
 - `ES_KB_HOST`: Elasticsearch Knowledge Base host URL
-- `ES_URL`: Elasticsearch URL used by the embedding exporters
-- `ES_API_KEY`: Elasticsearch API key used by the embedding exporters
+
+> The Elasticsearch cluster that produced `data/chunks/` is **no longer
+> reachable**. That export is a frozen local snapshot (gitignored); the scripts
+> that regenerated it are in `scripts/archived/` and cannot run. `ES_URL` /
+> `ES_API_KEY` are no longer used; verify search offline with `--sample` or
+> `--max-vectors`.
 
 ## Usage
 
@@ -250,7 +249,7 @@ prompt before searching:
 python -m embedding.search --sample --max-length 128 --encode-batch-size 1 \
   "a first time story at summer camp" --top-k 5
 
-# Search the full Parquet export written by embedding/get_chuncks.py
+# Search the frozen local Parquet export in data/chunks/ (read-only snapshot)
 python -m embedding.search "a cabin weekend" --top-k 10
 ```
 
@@ -296,7 +295,6 @@ python -m ruff check pipeline/ insights/
 - **pipeline/**: Core processing logic, designed for per-story operations
 - **insights/**: Full-corpus analysis and platform features
 - **embedding/**: Vector embeddings and similarity search
-- **parse/**: Document parsing utilities
 - **scripts/**: Operational wrappers and utilities
 - **tests/**: Comprehensive test suite
 - **docs/**: Specifications, plans, and documentation
@@ -321,8 +319,6 @@ python -m ruff check pipeline/ insights/
 
 ```
 Raw Stories
-    ↓
-[parse/] Document Parsing
     ↓
 [pipeline/profiler.py] Text Cleaning & Safety Screening
     ↓

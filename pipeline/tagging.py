@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 import re
-from typing import List, Dict, Set, Any
+from typing import List
 from pipeline.schemas import (
     StoryTaxonomy,
     HeatLevel,
     AudioDurationTier,
+    StoryMetrics,
 )
 
 # Rule-based taxonomy classifiers based on keyword, bigram, and context patterns
@@ -67,11 +68,11 @@ class StoryTaxonomyTagger:
         text: str,
         title: str,
         raw_tags: List[str],
-        metrics: Dict[str, Any]
+        metrics: StoryMetrics
     ) -> StoryTaxonomy:
         combined_text = f"{title} {' '.join(raw_tags)} {text}".lower()
-        word_count = metrics.get("word_count", 0)
-        explicit_density = metrics.get("explicit_density", 0.0)
+        word_count = metrics.word_count
+        explicit_density = metrics.explicit_density
 
         # 1. Detect Tropes
         detected_tropes: List[str] = []
@@ -119,8 +120,8 @@ class StoryTaxonomyTagger:
             pov = "Third Person"
 
         # 6. Pacing
-        dialogue_ratio = metrics.get("dialogue_ratio", 0.0)
-        avg_sentence_len = metrics.get("avg_sentence_len", 0.0)
+        dialogue_ratio = metrics.dialogue_ratio
+        avg_sentence_len = metrics.avg_sentence_len
         if dialogue_ratio > 0.35 and avg_sentence_len < 16:
             pacing = "Fast / Instant Passion"
         elif dialogue_ratio < 0.15 or avg_sentence_len > 24:

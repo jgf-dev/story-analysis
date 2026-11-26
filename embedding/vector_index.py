@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import faiss
 import numpy as np
@@ -17,7 +18,9 @@ from embedding.data_loading import (
     iter_embedding_batches,
     iter_sample_chunks,
 )
-from embedding.text_encoder import JinaTextEncoder
+
+if TYPE_CHECKING:  # the seam is a Protocol; no runtime import of the encoder
+    from embedding.text_encoder import TextEncoder
 
 
 @dataclass(frozen=True)
@@ -88,7 +91,7 @@ class ChunkVectorIndex:
         cls,
         sample_path: str | Path = DEFAULT_SAMPLE_PATH,
         *,
-        encoder: JinaTextEncoder,
+        encoder: TextEncoder,
         batch_size: int = DEFAULT_ENCODE_BATCH_SIZE,
         max_vectors: int | None = None,
     ) -> ChunkVectorIndex:

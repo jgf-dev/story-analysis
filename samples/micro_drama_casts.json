@@ -1,0 +1,56 @@
+{
+  "elevator": {
+    "title": "The Penthouse Elevator",
+    "trope": "Enemies to Lovers • Forced Proximity",
+    "hook_headline": "HE PINNED HIS RIVAL BETWEEN FLOORS",
+    "hook_first_line": "Trapped with the rival trying to take his firm.",
+    "cliffhanger_line": "The lights went out. Neither of them moved away.",
+    "cta_text": "Listen to Chapter 1 uncut on Project A",
+    "cta_subtext": "Tap Link in Bio • VIP Early Access Open",
+    "target_duration_sec": 32.0,
+    "tags": ["EnemiesToLovers", "BillionaireRomance", "AudioDrama", "ProjectA", "RomanceTok"],
+    "dialogue": [
+      {"speaker": "NARRATOR", "voice_role": "NARRATOR", "text": "The elevator dropped two feet and jammed between floors.", "emotion": "tense", "pause_after_sec": 0.2},
+      {"speaker": "LIAM", "voice_role": "CHARACTER_RIVAL", "text": "Three hours before the board vote. Of all the days for hydraulic failure.", "emotion": "frustrated", "pause_after_sec": 0.25},
+      {"speaker": "CHRISTIAN", "voice_role": "CHARACTER_DOMINANT", "text": "You're nervous, Liam.", "emotion": "calculating", "pause_after_sec": 0.2},
+      {"speaker": "LIAM", "voice_role": "CHARACTER_RIVAL", "text": "I'm trapped with the rival trying to take my firm. What do you expect?", "emotion": "defiant", "pause_after_sec": 0.25},
+      {"speaker": "CHRISTIAN", "voice_role": "CHARACTER_DOMINANT", "text": "I expect you to stop pretending you care about the board vote right now.", "emotion": "low_whisper", "pause_after_sec": 0.3},
+      {"speaker": "CHRISTIAN", "voice_role": "CHARACTER_DOMINANT", "text": "You've been glaring at me across conference tables for six months. Tell me I'm wrong.", "emotion": "dominant_whisper", "pause_after_sec": 0.4}
+    ]
+  },
+  "cabin": {
+    "title": "Cabin Fever - Late Autumn",
+    "trope": "Friends to Lovers • Snowbound",
+    "hook_headline": "SNOWED IN FOR THREE DAYS WITH HIS BEST FRIEND",
+    "hook_first_line": "Tell me to stop now, or don't say another word.",
+    "cliffhanger_line": "He pulled him in until their lips touched in the dark.",
+    "cta_text": "Experience the full audio romance on Project A",
+    "cta_subtext": "Link in Bio • Join the Free Early Access",
+    "target_duration_sec": 30.0,
+    "tags": ["FriendsToLovers", "SlowBurn", "CabinRomance", "AudioDrama", "ProjectA"],
+    "dialogue": [
+      {"speaker": "NARRATOR", "voice_role": "NARRATOR", "text": "Three days snowed in at a remote mountain cabin.", "emotion": "atmospheric", "pause_after_sec": 0.2},
+      {"speaker": "MARCUS", "voice_role": "CHARACTER_DOMINANT", "text": "You took your time out there. I was starting to think you got lost in the pines.", "emotion": "warm_raspy", "pause_after_sec": 0.25},
+      {"speaker": "JULIAN", "voice_role": "CHARACTER_SUBTLE", "text": "Not lost. Just thinking.", "emotion": "guarded", "pause_after_sec": 0.2},
+      {"speaker": "MARCUS", "voice_role": "CHARACTER_DOMINANT", "text": "Stop thinking so much.", "emotion": "intense", "pause_after_sec": 0.3},
+      {"speaker": "MARCUS", "voice_role": "CHARACTER_DOMINANT", "text": "Tell me to stop now. Or don't say another word.", "emotion": "whisper", "pause_after_sec": 0.4}
+    ]
+  },
+  "hospital": {
+    "title": "Late Night Shift at Central",
+    "trope": "Forbidden Encounter • Night Shift",
+    "hook_headline": "THE OFFICER DIDN'T LEAVE AFTER HIS SHIFT",
+    "hook_first_line": "Who said anything about coffee?",
+    "cliffhanger_line": "He closed the break room door behind them.",
+    "cta_text": "Listen to Part 1 uncut on Project A",
+    "cta_subtext": "Tap Link in Bio • New Episodes Weekly",
+    "target_duration_sec": 28.0,
+    "tags": ["DoctorRomance", "Uniform", "NightShift", "ProjectA", "AudioDrama"],
+    "dialogue": [
+      {"speaker": "NARRATOR", "voice_role": "NARRATOR", "text": "Two in the morning at the trauma ward nurses' station.", "emotion": "late_night", "pause_after_sec": 0.2},
+      {"speaker": "OFFICER MILLER", "voice_role": "CHARACTER_DOMINANT", "text": "You look like hell tonight, Doc.", "emotion": "deep_teasing", "pause_after_sec": 0.25},
+      {"speaker": "DR BENNETT", "voice_role": "CHARACTER_SUBTLE", "text": "Flattery won't get you free coffee, Officer.", "emotion": "tired_playful", "pause_after_sec": 0.2},
+      {"speaker": "OFFICER MILLER", "voice_role": "CHARACTER_DOMINANT", "text": "Who said anything about coffee?", "emotion": "low_whisper", "pause_after_sec": 0.4}
+    ]
+  }
+}

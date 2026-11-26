@@ -6,10 +6,10 @@ channel branding, kinetic ASS subtitles, and high-converting funnel outro cards.
 
 import os
 import subprocess
-from typing import Dict, Any, Optional
+from typing import Dict, Optional
 from PIL import Image, ImageDraw, ImageFont
 
-from pipeline.micro_drama.models import MicroDramaScript
+from pipeline.micro_drama.models import MicroDramaScript, OUTRO_SECONDS
 
 # Default brand handles per channel
 DEFAULT_HANDLES = {
@@ -141,7 +141,7 @@ class VideoCompositor:
         )
         draw.text(
             (540, 1707),
-            "Tap Link in Bio for Full Chapter & Early Access",
+            script.cta_subtext,
             font=f_footer_sub,
             fill=(251, 113, 133),
             anchor="mm",
@@ -216,7 +216,7 @@ class VideoCompositor:
 
         draw.text(
             (540, 830),
-            "LISTEN TO CHAPTER 1 UNCUT",
+            script.cta_text.upper(),
             font=f_cta_main,
             fill=(255, 255, 255),
             anchor="mm",
@@ -297,7 +297,11 @@ class VideoCompositor:
         self.generate_base_overlay(script, base_overlay_path, handles)
         self.generate_outro_card(script, outro_overlay_path, handles)
 
-        outro_start = dialogue_duration_sec if dialogue_duration_sec else max(duration_sec - 4.5, 0.0)
+        outro_start = (
+            dialogue_duration_sec
+            if dialogue_duration_sec
+            else max(duration_sec - OUTRO_SECONDS, 0.0)
+        )
 
         # Procedural atmospheric background filter:
         # Dark slate gradient base modulated with subtle warm cinematic vignette
@@ -309,7 +313,7 @@ class VideoCompositor:
         # Waveform filter:
         # Dimensions: 840x180, centered at y=680
         wave_filter = (
-            f"[0:a]showwaves=s=840x180:mode=line:colors=0x38bdf8@0.95|0xf43f5e@0.85:scale=sqrt:r=30[wave]"
+            "[0:a]showwaves=s=840x180:mode=line:colors=0x38bdf8@0.95|0xf43f5e@0.85:scale=sqrt:r=30[wave]"
         )
 
         # Composite stack:

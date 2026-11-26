@@ -3,7 +3,7 @@ import html
 import re
 import unicodedata
 from typing import Any
-from pipeline.schemas import SafetyAudit, SafetyVerdict
+from pipeline.schemas import StoryMetrics, SafetyAudit, SafetyVerdict
 
 HEADER_PATTERNS: list[Pattern[str]]
 UNDERAGE_INDICATORS: list[Pattern[str]]
@@ -24,4 +24,4 @@ class StoryProfiler:
     def extract_metadata_from_headers(raw_text: str, default_title: str = "", default_author: str = "") -> tuple[str, str]: ...
 
     @classmethod
-    def calculate_text_metrics(cls, text: str, density_scan_chars: int = None) -> dict[str, Any]: ...
+    def calculate_text_metrics(cls, text: str, density_scan_chars: int = None) -> StoryMetrics: ...

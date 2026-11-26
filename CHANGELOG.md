@@ -10,8 +10,141 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ## [Unreleased]
 
+### Changed
+
+- **`insights/corpus_prep.py` split into focused modules.** The 751-line module is
+  now the streaming loop only: `insights/minhash.py` (signatures, banded LSH,
+  `BandedDeduper`), `insights/catalog_db.py` (schema, `open_db`, `insert_story`),
+  `insights/checkpoint.py` (`IngestCheckpoint`, the single owner of
+  rows_done/last_offset/seen_ids) and `insights/error_report.py`
+  (`ErrorReport`, `error_signature`, `report_failures`). `corpus_prep`
+  re-exports the public names so existing imports keep working. Three defects
+  found while extracting are fixed, each with a test: the commit guard's
+  `or offset >= 0` was always true so `COMMIT_ROWS` never applied; `state_path`
+  was stored and never read (the docstring wrongly claimed file-based state);
+  and a canonical id entered dedup state **before** its row was written, so a
+  failed write left a phantom canonical with no row behind it.
+- **Typed `StoryMetrics`.** `StoryProfiler.calculate_text_metrics` returns a
+  `StoryMetrics` dataclass instead of a ten-key `dict[str, Any]`. `quality.py`,
+  `tagging.py`, `catalog_row.py` and `orchestrator.py` read attributes, so a
+  renamed field now fails at import rather than silently zeroing a quality
+  dimension. `story_row` still consumes a dict because `corpus_prep` projects
+  `StoryMetrics` with `asdict`.
+- **`scripts/measure_safety.py` owns no rules.** The harness no longer restates
+  the safety regexes or the tag set; it attributes each verdict from the terms
+  `audit_safety` actually flagged against `profiler.REGEX_PATTERNS` and
+  `UNDERAGE_TAG_KEYWORDS`. This removes the unreachable "BARE NUMERAL ONLY"
+  branch (whose rule was deleted in STO-1247) and reports
+  `FLAGGED_MANUAL_REVIEW` causes too.
+- **Micro-drama adaptation is data-driven.** `ScriptAdapter.adapt_story` takes an
+  explicit `cast` name and an `AdaptationInput` built from a `ProcessedStory`
+  (contract field `clean_text`, not `text`). Canned casts moved to
+  `samples/micro_drama_casts.json`. Production no longer dispatches on sample
+  ids or title words — a story titled "Night Shift" no longer receives Officer
+  Miller. `compliance_verified` is computed from each script's own dialogue on
+  every branch, the compositor and social copy read `script.cta_text` /
+  `script.tags` instead of hardcoded literals, and the 4.5s outro is one
+  `models.OUTRO_SECONDS` constant shared by the audio engine and compositor.
+  First tests for the package: `tests/test_micro_drama.py`.
+- **Dense search collapsed to one function.** `ChunkSearchEngine` (a 83-line
+  pass-through whose only unique logic was a fifth dimension check) is now
+  `embedding/search_engine.py::search_chunks(index, encoder, query, top_k)`. The
+  encoder is declared as the `embedding/text_encoder.py::TextEncoder` Protocol,
+  so `embedding/vector_index.py` no longer imports `text_encoder`. The index
+  owns `from_parquet`/`from_sample`; `embedding/search.py` is the CLI and no
+  longer a 19-name re-export facade with two private aliases. Verified offline
+  against the frozen `data/chunks/` shards (5,000 vectors indexed and ranked);
+  no Elasticsearch or network call is made.
+
+### Removed
+
+- **`parse/` deleted.** The module had zero importers, six `-> bool` methods that
+  never returned, a typo'd `MALLFORMED_SCHEMA` constant, unused
+  `Limits`/`VariableLimits`, and no `__main__`. Its stub `types/parse/parse.pyi`
+  goes with it. This closes `COMMENTS.md` finding 8 / STO-1250 ("parse not wired
+  into the pipeline") by removal. `unstructured-transform-client` stays declared
+  in `pyproject.toml` but is now unused.
+- **Elasticsearch export scripts archived.** `embedding/get_chuncks.py`,
+  `embedding/get_vectors.py` and `scripts/elasticsearch/decompress_reindex.py`
+  moved to `scripts/archived/` with a README explaining that the ES cluster is
+  unreachable and `data/chunks/` is a frozen local snapshot. `ES_URL` /
+  `ES_API_KEY` removed from `.flox/env/manifest.toml` and the README setup
+  section. `embedding/export_utils.py` is kept: `data_loading` still calls
+  `recover_published_directory` at read time.
+
+### Fixed
+
+- **`dialogue_ratio` divided a windowed count by the full-text word count.**
+  `calculate_text_metrics(text, density_scan_chars=…)` counted dialogue words in
+  the truncated window but divided by the whole story's `word_count`, so the
+  ratio shrank as a story grew (a 21.7k-char fixture reported 0.0 instead of
+  0.161, dropping its quality tier from 2 to 3). Both numerator and denominator
+  now come from the same window.
+- **One Catalog Row adapter for the per-story chain.** `pipeline/catalog_row.py`
+  now owns row normalisation (`normalize_row`) and the clean → safety → metrics →
+  quality → taxonomy → TTS chain (`analyze_story`), under a single
+  `ScanBudget` (`DEFAULT_SCAN_BUDGET`: header 3,000 / density 15,000 / tag 8,000
+  / header-metadata 4,000 chars). `pipeline/orchestrator.py`,
+  `pipeline/cli.py` and `insights/corpus_prep.py` all call it instead of keeping
+  private copies. **Behaviour change:** the batch CLI previously scanned the
+  whole text (`clean_text(raw.text)` with no windows) while the ingester used
+  bounded windows, so the same Story could land in a different quality tier and
+  pacing label depending on the entrypoint — a 21.7k-char fixture was Tier 2 /
+  Medium Pace through `pipeline.cli` but Tier 3 / Slow Burn through
+  `insights.corpus_prep`. Both now produce the same Story Analysis.
+  `pipeline/schemas.StoryAnalysis` is the shared result shape;
+  `RawStory.raw_metadata` carries the extra CSV columns. Covered by the new
+  `tests/test_catalog_row.py`.
+- **`StoryDeduplicator` returns a Dedup Decision.** `process_story` now returns
+  a `DedupDecision` (`is_canonical`, `cluster_id`, `similarity`, `exact_hash`)
+  instead of a 3-tuple, and its three internal maps are private.
+  **Bug fix:** `pipeline/orchestrator.py` looked the exact hash up in the private
+  `exact_hash_map` with a *text* key against a *hash*-keyed map, so the lookup
+  always missed and `ProcessedStory.exact_hash` was the story id — never a
+  digest. It now carries the digest across the seam. `compute_exact_hash` is the
+  single owner of the digest contract and `insights.corpus_prep.normalized_hash`
+  delegates to it, so batch and streaming catalogues produce identical hashes.
+- **Dedup's `quality_score` parameter removed.** `process_story` accepted a
+  quality score it never read, implying quality-ranked canonical selection. It
+  never happened: canonical selection is first-seen. The parameter is gone; the
+  interface no longer claims otherwise. Quality-ranked selection remains open as
+  STO-1248.
+- **Not collapsed: the two MinHash implementations.** `pipeline/dedup.py` (64
+  permutations, 4-word shingles, exact-Jaccard verification, full shingle sets)
+  and `insights/corpus_prep.py` (128 permutations, 5-word shingles, banded LSH,
+  uint32 signatures, 30k-char source) serve different scale contracts — bounded
+  precision in memory versus bounded memory over a 300K-row stream. They stay
+  separate behind the one `DedupDecision` interface; unifying them is deferred
+  to step 3 of `docs/plans/architecture-deepening/plan.md`.
+- **Catalog Row seam note.** `docs/INSIGHT_PLATFORM.md` records that the scan
+  windows are a property of `pipeline/catalog_row.py`, not of `insights.corpus_prep.py`.
+  `docs/ARCHITECTURE.md` gains the new module, the resolved `exact_hash` drift,
+  and the frozen-export constraint. Type stubs under `types/` follow the new
+  interfaces, and the drifted `types/insights/corpus_prep.pyi` `COMMIT_ROWS`
+  (`5_000` → the actual `600`) is corrected.
+
+### Fixed
+
+- **`exact_hash` was never a hash.** See the dedup-seam entry above:
+  `ProcessedStory.exact_hash` now contains the 64-hex normalised SHA-256 digest
+  instead of falling back to the story id. Covered by
+  `tests/test_catalog_row.py::test_dedup_decision_hash_survives_the_orchestrator_seam`.
+
 ### Added
 
+- **Architecture-deepening plan, glossary, and the frozen-export constraint.**
+  `docs/plans/architecture-deepening/plan.md` records the reviewed plan for all
+  eight findings from the `/improve-codebase-architecture` review, scoping steps
+  0–2 for implementation and steps 3–8 as planned. `GLOSSARY.md` is the first
+  domain glossary for this repository (**Catalog Row**, **Story Analysis**,
+  **Dedup Decision**, plus the existing **Story**, **Safety Verdict** and
+  **Canonical Story**). The plan records that the Elasticsearch embedding
+  endpoint is no longer reachable: `data/chunks/part-00..03.parquet` are a frozen
+  local snapshot (~3.7 GB, read-only, gitignored) and
+  `embedding/get_chuncks.py`, `embedding/get_vectors.py` and
+  `scripts/elasticsearch/decompress_reindex.py` can no longer run, so `ES_URL` /
+  `ES_API_KEY` and the instructions to regenerate the export are stale. No code
+  changed in this entry.
 - **`docs/ARCHITECTURE.md`.** Single onboarding entry point for the whole
   repository: the three deliverables (TTS catalogue, insight platform,
   micro-drama videos), the `pipeline/` → `insights/` → `embedding/` module map,

@@ -7,9 +7,9 @@ import csv
 import json
 from pathlib import Path
 
+from pipeline.catalog_row import normalize_row
 from pipeline.embeddings import VectorIndex
 from pipeline.orchestrator import PipelineOrchestrator
-from pipeline.profiler import StoryProfiler
 from pipeline.schemas import ProcessedStory, RawStory
 from pipeline.tts_prioritizer import TTSPrioritizer
 
@@ -38,44 +38,7 @@ def load_raw_stories(input_path: str, limit: int | None = None) -> list[RawStory
             for row in reader:
                 if limit and len(stories) >= limit:
                     break
-                story_id = str(row.get("id", len(stories) + 1))
-                content = row.get("content", "") or row.get("text", "")
-
-                title = (row.get("title") or "").strip()
-                if not title or title.lower() in ("unknown", "untitled story", "untitled"):
-                    slug = (row.get("story_slug") or "").replace("-", " ").title()
-                    title = slug if slug else "Untitled Story"
-
-                author = (row.get("author_name") or row.get("author") or "").strip()
-                if not author or author.lower() in ("unknown", "unknown / anonymous", "anonymous"):
-                    author = "Unknown / Anonymous"
-
-                # Check if text headers contain richer metadata
-                header_title, header_author = StoryProfiler.extract_metadata_from_headers(content, default_title=title, default_author=author)
-                if header_title:
-                    title = header_title
-                if header_author and author == "Unknown / Anonymous":
-                    author = header_author
-
-                tags = []
-                if row.get("orientation"):
-                    tags.append(row["orientation"])
-                if row.get("category"):
-                    tags.append(row["category"])
-
-                stories.append(
-                    RawStory(
-                        id=story_id,
-                        title=title,
-                        author=author,
-                        text=content,
-                        tags=tags,
-                        source_url=row.get("url"),
-                        source_archive="Nifty Archive",
-                        created_date=row.get("publication_date") or row.get("created_at"),
-                        raw_metadata={"path": row.get("path"), "category": row.get("category"), "slug": row.get("story_slug"), "chapter_num": row.get("chapter_num")},
-                    )
-                )
+                stories.append(normalize_row(row))
     else:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)

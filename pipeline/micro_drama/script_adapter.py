@@ -1,18 +1,33 @@
 """
 Story-to-Script Adaptation Workflow for Micro-Dramas.
-Transforms raw romantic/drama audio concepts into 30-45s vertical micro-drama scripts
-with high-retention hooks, escalating tension, cliffhangers, and funnel CTAs.
+Transforms a Catalog Row into a 28-45s vertical micro-drama script with a
+high-retention hook, escalating tension, a cliffhanger, and a funnel CTA.
+
+The adapter has one input contract — an ``AdaptationInput`` built from a
+``ProcessedStory`` (or a dict carrying the same fields). Canned casts live in
+``samples/micro_drama_casts.json`` as data; they are selected by an explicit
+``cast`` name, never by guessing from a story id or a word in the title.
+
+Compliance is computed for every script, never asserted.
 """
 
+from __future__ import annotations
+
+import json
 import re
-from typing import Dict, Any, List, Optional
-from pipeline.micro_drama.models import MicroDramaScript, DialogueLine
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pipeline.micro_drama.models import DialogueLine, MicroDramaScript
+
+CASTS_PATH = Path(__file__).resolve().parents[2] / "samples" / "micro_drama_casts.json"
 
 # Social Media Community Guidelines compliance filter
 EXPLICIT_TERMS = {
     r"\bpenis\b", r"\bcock\b", r"\bdick\b", r"\basshole\b", r"\bfuck(?:ing|ed)?\b",
     r"\bcum(?:ming)?\b", r"\borgasm\b", r"\berection\b", r"\bhard-on\b", r"\bpenetrat\w+",
-    r"\bnaked\b", r"\bnude\b", r"\bclit\w*", r"\bsex\b"
+    r"\bnaked\b", r"\bnude\b", r"\bclit\w*", r"\bsex\b",
 }
 
 # SFW High-Tension Sensory Substitutions
@@ -25,242 +40,142 @@ SENSORY_SUBSTITUTIONS = [
 ]
 
 
-class ScriptAdapter:
-    """
-    Adapts story concepts into social-optimized micro-drama video scripts.
-    """
+@dataclass(frozen=True)
+class AdaptationInput:
+    """The one input contract of the micro-drama adapter."""
 
-    def __init__(self):
-        pass
+    story_id: str
+    title: str
+    text: str
+    trope: str | None = None
+    tags: list[str] | None = None
+
+    @classmethod
+    def from_story(cls, story: Any) -> AdaptationInput:
+        """Build from a ``ProcessedStory`` or a dict carrying the same fields."""
+        if isinstance(story, dict):
+            taxonomy = story.get("taxonomy") or {}
+            tropes = taxonomy.get("tropes") or [] if isinstance(taxonomy, dict) else []
+            return cls(
+                story_id=str(story.get("id", "custom_story")),
+                title=story.get("title") or "Untitled Drama",
+                text=story.get("clean_text") or story.get("text") or "",
+                trope=tropes[0] if tropes else None,
+                tags=list(tropes),
+            )
+
+        taxonomy = getattr(story, "taxonomy", None)
+        tropes = list(getattr(taxonomy, "primary_tropes", []) or [])
+        return cls(
+            story_id=str(getattr(story, "id", "custom_story")),
+            title=getattr(story, "title", "") or "Untitled Drama",
+            text=getattr(story, "clean_text", "") or "",
+            trope=tropes[0] if tropes else None,
+            tags=tropes,
+        )
+
+
+def load_casts(path: Path = CASTS_PATH) -> dict[str, dict[str, Any]]:
+    """Load the sample casts. They are data, not production branches."""
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+class ScriptAdapter:
+    """Adapts a Catalog Row into a social-optimized micro-drama script."""
+
+    def __init__(self, casts: dict[str, dict[str, Any]] | None = None):
+        self._casts = casts if casts is not None else load_casts()
 
     def check_compliance(self, text: str) -> bool:
-        """
-        Verify text adheres to TikTok, Reels, and YouTube Shorts SFW community guidelines.
-        Returns False if explicit anatomical or pornographic terms are present.
-        """
+        """Verify text adheres to TikTok, Reels and Shorts SFW guidelines."""
         lower = text.lower()
-        for pat in EXPLICIT_TERMS:
-            if re.search(pat, lower):
+        for pattern in EXPLICIT_TERMS:
+            if re.search(pattern, lower):
                 return False
         return True
 
     def sanitize_for_social(self, text: str) -> str:
-        """
-        Replaces explicit terminology with high-tension romance phrasing.
-        """
+        """Replace explicit terminology with high-tension romance phrasing."""
         result = text
-        for pat, sub in SENSORY_SUBSTITUTIONS:
-            result = re.sub(pat, sub, result, flags=re.IGNORECASE)
+        for pattern, sub in SENSORY_SUBSTITUTIONS:
+            result = re.sub(pattern, sub, result, flags=re.IGNORECASE)
         return result
 
-    def adapt_story(self, story_data: Dict[str, Any]) -> MicroDramaScript:
+    def adapt_story(
+        self, story: Any, *, cast: str | None = None
+    ) -> MicroDramaScript:
+        """Adapt a story into a script.
+
+        ``cast`` selects a canned sample cast by name (``"elevator"``,
+        ``"cabin"``, ``"hospital"``). Anything else gets the generic adapter.
+        Selection is explicit so no production story receives a fabricated cast
+        because of its title.
         """
-        Adapts a story data dict into a structured MicroDramaScript.
-        Supports sample story IDs directly, and includes an intelligent
-        fallback extractor for arbitrary stories.
-        """
-        story_id = story_data.get("id", "custom_story")
-        title = story_data.get("title", "Untitled Drama")
-        tags = story_data.get("tags", [])
+        source = story if isinstance(story, AdaptationInput) else AdaptationInput.from_story(story)
+        if cast is not None:
+            if cast not in self._casts:
+                raise KeyError(
+                    f"unknown cast {cast!r}; available: {sorted(self._casts)}"
+                )
+            return self._build_from_cast(source, cast)
+        return self._build_generic_adapted_script(source)
 
-        # Handlers for canonical story concepts
-        if story_id == "raw_story_007_micro_drama" or "Elevator" in title:
-            return self._build_elevator_script(story_data)
-        elif story_id in ("raw_story_001", "raw_story_003_near_duplicate") or "Cabin" in title:
-            return self._build_cabin_script(story_data)
-        elif story_id == "raw_story_002_noisy_html" or "Shift" in title:
-            return self._build_hospital_script(story_data)
-        else:
-            return self._build_generic_adapted_script(story_data)
-
-    def _build_elevator_script(self, story_data: Dict[str, Any]) -> MicroDramaScript:
+    def _build_from_cast(self, source: AdaptationInput, cast: str) -> MicroDramaScript:
+        spec = self._casts[cast]
         dialogue = [
             DialogueLine(
-                speaker="NARRATOR",
-                voice_role="NARRATOR",
-                text="The elevator dropped two feet and jammed between floors.",
-                emotion="tense",
-                pause_after_sec=0.2,
-            ),
-            DialogueLine(
-                speaker="LIAM",
-                voice_role="CHARACTER_RIVAL",
-                text="Three hours before the board vote. Of all the days for hydraulic failure.",
-                emotion="frustrated",
-                pause_after_sec=0.25,
-            ),
-            DialogueLine(
-                speaker="CHRISTIAN",
-                voice_role="CHARACTER_DOMINANT",
-                text="You're nervous, Liam.",
-                emotion="calculating",
-                pause_after_sec=0.2,
-            ),
-            DialogueLine(
-                speaker="LIAM",
-                voice_role="CHARACTER_RIVAL",
-                text="I'm trapped with the rival trying to take my firm. What do you expect?",
-                emotion="defiant",
-                pause_after_sec=0.25,
-            ),
-            DialogueLine(
-                speaker="CHRISTIAN",
-                voice_role="CHARACTER_DOMINANT",
-                text="I expect you to stop pretending you care about the board vote right now.",
-                emotion="low_whisper",
-                pause_after_sec=0.3,
-            ),
-            DialogueLine(
-                speaker="CHRISTIAN",
-                voice_role="CHARACTER_DOMINANT",
-                text="You've been glaring at me across conference tables for six months. Tell me I'm wrong.",
-                emotion="dominant_whisper",
-                pause_after_sec=0.4,
-            ),
+                speaker=line["speaker"],
+                voice_role=line["voice_role"],
+                text=line["text"],
+                emotion=line.get("emotion", "intense"),
+                pause_after_sec=line.get("pause_after_sec", 0.25),
+            )
+            for line in spec["dialogue"]
         ]
-
+        spoken = " ".join(line.text for line in dialogue)
         return MicroDramaScript(
-            story_id=story_data.get("id", "raw_story_007_micro_drama"),
-            title="The Penthouse Elevator",
-            trope="Enemies to Lovers • Forced Proximity",
-            hook_headline="HE PINNED HIS RIVAL BETWEEN FLOORS",
-            hook_first_line="Trapped with the rival trying to take his firm.",
+            story_id=source.story_id,
+            title=spec["title"],
+            trope=spec["trope"],
+            hook_headline=spec["hook_headline"],
+            hook_first_line=spec["hook_first_line"],
             dialogue=dialogue,
-            cliffhanger_line="The lights went out. Neither of them moved away.",
-            cta_text="Listen to Chapter 1 uncut on Project A",
-            cta_subtext="Tap Link in Bio • VIP Early Access Open",
-            target_duration_sec=32.0,
-            tags=["EnemiesToLovers", "BillionaireRomance", "AudioDrama", "ProjectA", "RomanceTok"],
-            compliance_verified=True,
+            cliffhanger_line=spec["cliffhanger_line"],
+            cta_text=spec["cta_text"],
+            cta_subtext=spec["cta_subtext"],
+            target_duration_sec=spec["target_duration_sec"],
+            tags=list(spec["tags"]),
+            compliance_verified=self.check_compliance(spoken),
         )
 
-    def _build_cabin_script(self, story_data: Dict[str, Any]) -> MicroDramaScript:
-        dialogue = [
-            DialogueLine(
-                speaker="NARRATOR",
-                voice_role="NARRATOR",
-                text="Three days snowed in at a remote mountain cabin.",
-                emotion="atmospheric",
-                pause_after_sec=0.2,
-            ),
-            DialogueLine(
-                speaker="MARCUS",
-                voice_role="CHARACTER_DOMINANT",
-                text="You took your time out there. I was starting to think you got lost in the pines.",
-                emotion="warm_raspy",
-                pause_after_sec=0.25,
-            ),
-            DialogueLine(
-                speaker="JULIAN",
-                voice_role="CHARACTER_SUBTLE",
-                text="Not lost. Just thinking.",
-                emotion="guarded",
-                pause_after_sec=0.2,
-            ),
-            DialogueLine(
-                speaker="MARCUS",
-                voice_role="CHARACTER_DOMINANT",
-                text="Stop thinking so much.",
-                emotion="intense",
-                pause_after_sec=0.3,
-            ),
-            DialogueLine(
-                speaker="MARCUS",
-                voice_role="CHARACTER_DOMINANT",
-                text="Tell me to stop now. Or don't say another word.",
-                emotion="whisper",
-                pause_after_sec=0.4,
-            ),
-        ]
-
-        return MicroDramaScript(
-            story_id=story_data.get("id", "raw_story_001"),
-            title="Cabin Fever - Late Autumn",
-            trope="Friends to Lovers • Snowbound",
-            hook_headline="SNOWED IN FOR THREE DAYS WITH HIS BEST FRIEND",
-            hook_first_line="Tell me to stop now, or don't say another word.",
-            dialogue=dialogue,
-            cliffhanger_line="He pulled him in until their lips touched in the dark.",
-            cta_text="Experience the full audio romance on Project A",
-            cta_subtext="Link in Bio • Join the Free Early Access",
-            target_duration_sec=30.0,
-            tags=["FriendsToLovers", "SlowBurn", "CabinRomance", "AudioDrama", "ProjectA"],
-            compliance_verified=True,
-        )
-
-    def _build_hospital_script(self, story_data: Dict[str, Any]) -> MicroDramaScript:
-        dialogue = [
-            DialogueLine(
-                speaker="NARRATOR",
-                voice_role="NARRATOR",
-                text="Two in the morning at the trauma ward nurses' station.",
-                emotion="late_night",
-                pause_after_sec=0.2,
-            ),
-            DialogueLine(
-                speaker="OFFICER MILLER",
-                voice_role="CHARACTER_DOMINANT",
-                text="You look like hell tonight, Doc.",
-                emotion="deep_teasing",
-                pause_after_sec=0.25,
-            ),
-            DialogueLine(
-                speaker="DR BENNETT",
-                voice_role="CHARACTER_SUBTLE",
-                text="Flattery won't get you free coffee, Officer.",
-                emotion="tired_playful",
-                pause_after_sec=0.2,
-            ),
-            DialogueLine(
-                speaker="OFFICER MILLER",
-                voice_role="CHARACTER_DOMINANT",
-                text="Who said anything about coffee?",
-                emotion="low_whisper",
-                pause_after_sec=0.4,
-            ),
-        ]
-
-        return MicroDramaScript(
-            story_id=story_data.get("id", "raw_story_002_noisy_html"),
-            title="Late Night Shift at Central",
-            trope="Forbidden Encounter • Night Shift",
-            hook_headline="THE OFFICER DIDN'T LEAVE AFTER HIS SHIFT",
-            hook_first_line="Who said anything about coffee?",
-            dialogue=dialogue,
-            cliffhanger_line="He closed the break room door behind them.",
-            cta_text="Listen to Part 1 uncut on Project A",
-            cta_subtext="Tap Link in Bio • New Episodes Weekly",
-            target_duration_sec=28.0,
-            tags=["DoctorRomance", "Uniform", "NightShift", "ProjectA", "AudioDrama"],
-            compliance_verified=True,
-        )
-
-    def _build_generic_adapted_script(self, story_data: Dict[str, Any]) -> MicroDramaScript:
-        title = story_data.get("title", "Untitled Story")
-        raw_text = story_data.get("text", "")
-        clean_text = self.sanitize_for_social(raw_text)
-
-        # Break into sentences
+    def _build_generic_adapted_script(self, source: AdaptationInput) -> MicroDramaScript:
+        clean_text = self.sanitize_for_social(source.text)
         sentences = [s.strip() for s in re.split(r"[.\n!?]+", clean_text) if len(s.strip()) > 10]
         hook = sentences[0] if sentences else "A secret that changed everything."
 
         dialogue = []
-        for i, s in enumerate(sentences[:4]):
+        for i, sentence in enumerate(sentences[:4]):
             speaker = "NARRATOR" if i == 0 else f"CHARACTER_{i}"
-            role = "NARRATOR" if i == 0 else ("CHARACTER_DOMINANT" if i % 2 == 1 else "CHARACTER_SUBTLE")
-            dialogue.append(DialogueLine(
-                speaker=speaker,
-                voice_role=role,
-                text=s[:120],
-                emotion="intense",
-                pause_after_sec=0.25,
-            ))
+            role = "NARRATOR" if i == 0 else (
+                "CHARACTER_DOMINANT" if i % 2 == 1 else "CHARACTER_SUBTLE"
+            )
+            dialogue.append(
+                DialogueLine(
+                    speaker=speaker,
+                    voice_role=role,
+                    text=sentence[:120],
+                    emotion="intense",
+                    pause_after_sec=0.25,
+                )
+            )
 
+        spoken = " ".join(line.text for line in dialogue)
         return MicroDramaScript(
-            story_id=story_data.get("id", "generic_story"),
-            title=title[:40],
-            trope="Romance • Drama",
-            hook_headline=f"THEY THOUGHT NO ONE WOULD FIND OUT",
+            story_id=source.story_id,
+            title=source.title[:40],
+            trope=source.trope or "Romance • Drama",
+            hook_headline="THEY THOUGHT NO ONE WOULD FIND OUT",
             hook_first_line=hook[:70],
             dialogue=dialogue,
             cliffhanger_line="Find out what happened next.",
@@ -268,5 +183,5 @@ class ScriptAdapter:
             cta_subtext="Tap Link in Bio • Early Access",
             target_duration_sec=30.0,
             tags=["AudioDrama", "Romance", "ProjectA"],
-            compliance_verified=self.check_compliance(clean_text),
+            compliance_verified=self.check_compliance(spoken),
         )

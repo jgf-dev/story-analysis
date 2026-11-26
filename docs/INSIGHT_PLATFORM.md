@@ -19,6 +19,19 @@ This platform is internal-only and runs locally.
 The per-story transformations (cleaning, safety audit, metrics, quality tier,
 taxonomy tags) are reused from the `pipeline/` package built in JGF-4.
 
+### The Catalog Row seam
+
+Row normalisation and the per-story chain live in `pipeline/catalog_row.py`, not
+in `corpus_prep`. `normalize_row` resolves a raw row into a `RawStory` (title,
+author, slug fallback, header metadata, tags, source metadata) and
+`analyze_story` runs the chain under one `ScanBudget`
+(`DEFAULT_SCAN_BUDGET`: header 3,000 / density 15,000 / tag 8,000 /
+header-metadata 4,000 chars). `pipeline.cli`, `pipeline.orchestrator` and
+`insights.corpus_prep` all use that one budget, so the same Story yields the same
+story analysis — the same quality tier and pacing label — whichever command
+profiled it. `corpus_prep.process_row` only projects `StoryAnalysis` into the
+flat shape the SQLite writer consumes.
+
 ## Corpus prep (streaming, resumable)
 
 `insights/corpus_prep.py` reads the ~18.8 GB `stories_clean.csv` in a single
@@ -27,8 +40,9 @@ bounded-memory pass:
 1. **Parse** — RFC-quote-balanced record reader with byte-offset checkpoints
    (`meta.ingest_state`), so an interrupted run resumes where it stopped.
 2. **Clean** — HTML/entity decode, NFKC, mojibake fixes, Usenet/author-note
-   header stripping, paragraph normalisation. Header patterns are scanned on
-   the first 3,000 chars per post (headers live at the top) for speed.
+   header stripping, paragraph normalisation. Header patterns are scanned over
+   the first `header_scan_chars` of the post from the shared `ScanBudget`
+   (3,000 by default; headers live at the top) for speed.
 3. **Safety audit** — zero-tolerance underage/CSAM and extreme-violence
    screening. Flagged rows are retained as metadata only and excluded from all
    inspiration-facing views. See *Safety screening* below for the three verdicts.
@@ -193,10 +207,11 @@ uses the normal directory mode under the process umask on a first export.
    the Jina v5 models, so locally encoded vectors match the vectors
    Elasticsearch produced for the live index. The model returns 1024-d
    L2-normalised vectors, matching the export.
-4. `embedding/search_engine.py` (`ChunkSearchEngine.search`) encodes a
-   plaintext query and returns ranked `(story id, chunk index, cosine score)`
-   hits. Chunk text is not duplicated into the index; resolve it from the same
-   Parquet shard or Elasticsearch.
+4. `embedding/search_engine.py` (`search_chunks`) encodes a plaintext query and
+   returns ranked `(story id, chunk index, cosine score)` hits. It also owns the
+   single index/encoder dimension check; the encoder seam is the `TextEncoder`
+   Protocol. Chunk text is not duplicated into the index; resolve it from the
+   same Parquet shard.
 
 ```bash
 python -m embedding.search "two rivals at summer camp" --top-k 10

@@ -13,10 +13,8 @@ import time
 import zlib
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
-from pipeline.profiler import StoryProfiler
-from pipeline.quality import StoryQualityScorer
-from pipeline.tagging import StoryTaxonomyTagger
-from pipeline.tts_prioritizer import TTSPrioritizer
+from pipeline.catalog_row import analyze_story, normalize_row
+from pipeline.dedup import compute_exact_hash
 from pipeline.schemas import SafetyVerdict, QualityTier, HeatLevel
 
 NUM_PERMUTATIONS: Literal[128] = 128
@@ -26,7 +24,7 @@ MINHASH_SOURCE_CHARS: Literal[30000] = 30_000
 SHINGLE_K: Literal[5] = 5
 NEAR_DUP_THRESHOLD: float = 0.80
 BATCH_ROWS: Literal[300] = 300
-COMMIT_ROWS: Literal[5000] = 5_000
+COMMIT_ROWS: Literal[600] = 600
 PREVIEW_CHARS: Literal[8000] = 8_000
 KEEP_FULL_TEXT_MAX_CHARS: Literal[400000] = 400_000
 
