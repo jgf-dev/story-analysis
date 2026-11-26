@@ -1950,7 +1950,6 @@ dependencies = [
     { name = "torch", version = "2.10.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'emscripten' or sys_platform == 'win32'" },
     { name = "transformers" },
-    { name = "unstructured-transform-client" },
 ]
 
 [package.dev-dependencies]
@@ -1977,7 +1976,6 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.9.1" },
     { name = "torch", specifier = ">=2.8.0" },
     { name = "transformers", specifier = ">=5.23.0" },
-    { name = "unstructured-transform-client", specifier = ">=0.18.94" },
 ]
 
 [package.metadata.requires-dev]
@@ -2214,20 +2212,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/7a/29/6a1391d31cd00ff9e927215a224a880e1e84e826b64ba80a499e51c074d8/tzdata-2026.6.tar.gz", hash = "sha256:85d2cd9c09f81f0bb29db27759fc83af4f1e620efb814f8c5bf8b4cc4feece6d", size = 201017, upload-time = "2026-10-28T09:57:09.137Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl", hash = "sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec", size = 348210, upload-time = "2026-10-28T09:57:07.276Z" },
-]
-
-[[package]]
-name = "unstructured-transform-client"
-version = "0.18.119"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pydantic" },
-    { name = "python-dateutil" },
-    { name = "typing-extensions" },
-    { name = "urllib3" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f2/00/3afd9d481eabcf6ab0a0dcbf7af42f7aa6476934a98e60af37f723ad3456/unstructured_transform_client-0.18.119-py3-none-any.whl", hash = "sha256:b301c49770edbf9e77959b7150317286555b493e56a601cd66e665462c858ea0", size = 108615, upload-time = "2026-11-12T21:02:49.474Z" },
 ]
 
 [[package]]

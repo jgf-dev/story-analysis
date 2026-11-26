@@ -12,6 +12,29 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ### Changed
 
+- **Dedup implementations measured and kept separate (ADR-0002).** Added
+  `scripts/dedup_agreement.py` and measured both MinHash paths on the real
+  catalogue (`data/catalog.sqlite`, 311,410 stories). On 150 true near-duplicate
+  pairs the paths agree 97.3%; the batch path never flags a pair the streaming
+  path misses. 97.9% of the catalogue's 47,262 duplicate rows are exact-hash
+  duplicates, so near-dup scoring covers ~2% of dedup work. They stay separate
+  because the catalogue records only what the streaming path already decided, so
+  no independent ground truth exists to validate a merge; 75 pairs are labelled
+  duplicates that neither path accepts at 0.80. Merging belongs with the change
+  that redefines duplicate ground truth (STO-1248 / STO-1251). Recorded in
+  `docs/adr/0002-two-dedup-implementations.md` and
+  `docs/plans/architecture-deepening/dedup-baseline.md`; pinned by
+  `tests/test_insights.py::test_two_dedup_implementations_stay_separate`.
+- **Vector search verified offline end to end.** With the Elasticsearch exporter
+  gone, both remaining query paths were exercised against the real data: the
+  full frozen export (`data/chunks/`, **1,831,983** vectors indexed in 60s, all
+  four shards) and `--sample` with the real `jinaai/jina-embeddings-v5-text-small`
+  model (200 chunks encoded, ranked). Relevance spot-checked: "a cabin weekend"
+  returns "At My River Cabin", a rented-cabin story, and a cabin-interior scene
+  as its top three. No network is required for the frozen-shard path.
+- **`unstructured-transform-client` removed.** With `parse/` deleted it had no
+  importer. Dropped from `pyproject.toml` and `uv.lock` (one package removed,
+  the lock diff is 16 deletions and nothing else); the suite still passes.
 - **`insights/corpus_prep.py` split into focused modules.** The 751-line module is
   now the streaming loop only: `insights/minhash.py` (signatures, banded LSH,
   `BandedDeduper`), `insights/catalog_db.py` (schema, `open_db`, `insert_story`),

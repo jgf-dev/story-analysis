@@ -437,6 +437,29 @@ def test_extracted_modules_are_importable():
     assert callable(minhash.minhash_signature)
 
 
+def test_two_dedup_implementations_stay_separate():
+    """ADR-0002: the batch and streaming dedup paths are deliberately separate.
+
+    They serve different scale contracts (exact precision in memory vs bounded
+    memory over 311K rows). If someone unifies them, they must first produce an
+    independent ground-truth set — see
+    docs/plans/architecture-deepening/dedup-baseline.md.
+    """
+    from insights import minhash
+    from pipeline import dedup
+
+    assert dedup.NUM_PERMUTATIONS == 64
+    assert minhash.NUM_PERMUTATIONS == 128
+    assert dedup.NUM_PERMUTATIONS != minhash.NUM_PERMUTATIONS
+
+
+def test_dedup_agreement_harness_is_runnable():
+    """The baseline harness referenced by ADR-0002 must stay importable."""
+    from scripts import dedup_agreement
+
+    assert callable(dedup_agreement.load_stories)
+
+
 def test_commit_interval_is_enforced(tmp_path):
     """`or offset >= 0` was always true, so COMMIT_ROWS never applied."""
     monkeypatch_rows = [(f"Story {i}", BASE_LONG, "college", "2000-01-01") for i in range(1, 4)]

@@ -18,10 +18,26 @@
 | 7 | One owner for safety rules | **done** |
 | 8 | Typed `StoryMetrics` | **done** |
 
-All nine steps are implemented. Verification: `pytest` is **141 passed** (from
+All nine steps are implemented. Verification: `pytest` is **143 passed** (from
 the 103 baseline), `ruff --select F,E9` is clean on changed source, and dense
 search was exercised offline against the frozen `data/chunks/` shards. See
 `CHANGELOG.md` `[Unreleased]` for the entry per change.
+
+## Follow-up outcomes
+
+- **Step 2 deviation resolved: keep both MinHash implementations.** The plan
+  required a baseline before unifying them. Measured with the new
+  `scripts/dedup_agreement.py` on the real catalogue: 97.3% agreement on 150
+  true near-duplicate pairs, with the batch path a strict subset of the
+  streaming path. They stay separate because no independent ground truth exists
+  to validate a merge — see `docs/adr/0002-two-dedup-implementations.md` and
+  `docs/plans/architecture-deepening/dedup-baseline.md`.
+- **Vector search verified end to end without Elasticsearch.** The full frozen
+  export indexes 1,831,983 vectors across all four shards in ~60s, and `--sample`
+  works with the real Jina model (200 chunks encoded and ranked). Relevance was
+  spot-checked on the top hits, not just asserted.
+- **`unstructured-transform-client` removed** from `pyproject.toml` and
+  `uv.lock` once `parse/` was gone; no importer remained.
 
 **Commit boundary**: when steps 0–2 are done, verification is green, and the
 changelog has its entries — stop. Do not fold anything from steps 3–8 in "while

@@ -136,7 +136,8 @@ story-analysis/
 ├── scripts/
 │   ├── ingest.sh                # pipefail wrapper + zero-rows guard
 │   ├── measure_safety.py        # Safety verdict distribution harness
-│   └── elasticsearch/decompress_reindex.py  # base64+zlib → plaintext reindex
+│   ├── dedup_agreement.py       # Baseline: the two MinHash paths compared
+│   └── archived/                # Unreachable ES export scripts + README
 ├── tests/                       # 5 modules, 141 tests
 ├── samples/                     # sample_stories.json, 200-chunk JSONL sample
 ├── docs/                        # Specifications + this architecture doc

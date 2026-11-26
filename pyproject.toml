@@ -18,7 +18,6 @@ dependencies = [
     "scikit-learn>=1.9.1",
     "torch>=2.8.0",
     "transformers>=5.23.0",
-    "unstructured-transform-client>=0.18.94",
 ]
 
 [dependency-groups]
