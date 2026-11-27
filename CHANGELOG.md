@@ -12,6 +12,40 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ### Changed
 
+- **Micro-drama gained a TTS seam and a video seam; audiobook is now the default
+  path.** `pipeline/micro_drama/tts.py` defines a `TTSEngine` Protocol and
+  `pipeline/micro_drama/video.py` a `VideoRenderer` Protocol. Two real adapters
+  exist per role, which is what justifies the seams:
+  `engines/edge_tts_engine.py` (free, local, no credentials — dev and tests) and
+  `engines/gemini_tts_engine.py` (the production voice); `renderers/ffmpeg_renderer.py`
+  (local PIL + ASS + ffmpeg) and `renderers/gemini_video_renderer.py` (Gemini
+  Omni). `AudioEngine` became `AudioComposer`, which takes an engine instead of
+  hardcoding edge-tts; `AudioEngine` remains as an alias.
+
+  `MicroDramaPipeline` is now three independent stages — `adapt`, `produce_audio`,
+  `render_video` — plus `produce_audiobook`, the common story -> short-audiobook
+  path that never touches video code. `process_story(..., with_video=False)` runs
+  audio only. The CLI defaults to audio-only with `--engine {edge-tts,gemini}` and
+  opts into video with `--video [--video-backend ffmpeg|gemini-omni]`.
+
+  The Gemini TTS adapter uses only the standard library (`urllib`, `wave`,
+  `base64`) — no SDK — so the micro-drama core needs just `edge-tts` and `pillow`,
+  which is what makes it extractable to a small standalone repo. It reads
+  `GEMINI_API_KEY` / `GOOGLE_API_KEY` at call time, sends the key as a header
+  rather than in the URL, wraps Gemini's 24 kHz mono PCM in a WAV container, and
+  normalises to 44.1 kHz stereo so any engine's output concatenates identically.
+
+  Revideo, Motion Canvas, Shotstack and Motionflare are **not** adapters here:
+  they are not Python. They consume `MicroDramaScript.to_dict()`, which is the
+  contract a non-Python renderer would read.
+
+- **Verified end to end, for the first time.** `produce_audiobook` on the cabin
+  cast produced 21.0 s of real speech (44.1 kHz stereo PCM, −24.5 dB mean), and
+  `process_story(with_video=True)` produced a 2.3 MB MP4 (1080×1920 H.264 + AAC,
+  25.5 s) with ASS/SRT sidecars. Neither path had ever been run end to end before
+  this change. The Gemini adapters are constructed and unit-tested against faked
+  HTTP responses but have **not** been exercised against a live key.
+
 - **Dedup implementations measured and kept separate (ADR-0002).** Added
   `scripts/dedup_agreement.py` and measured both MinHash paths on the real
   catalogue (`data/catalog.sqlite`, 311,410 stories). On 150 true near-duplicate

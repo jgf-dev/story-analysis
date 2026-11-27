@@ -106,13 +106,17 @@ story-analysis/
 │   ├── catalog_row.py           # Catalog Row adapter: normalize_row + analyze_story
 │   ├── orchestrator.py          # Composes analyze_story + dedup; audit report
 │   ├── cli.py                   # Batch CLI → JSONL/JSON outputs
-│   └── micro_drama/             # Story → social video (README: undocumented)
+│   └── micro_drama/             # Story → audiobook (video optional)
 │       ├── models.py            # MicroDramaScript, DialogueLine, SubtitleCue
-│       ├── script_adapter.py    # 30-45s script + SFW compliance filter
-│       ├── audio_engine.py      # edge-tts multi-voice + procedural drone
+│       ├── script_adapter.py    # Story → script + SFW compliance filter
+│       ├── tts.py               # TTSEngine Protocol + VoiceProfile seam
+│       ├── audio_engine.py      # AudioComposer: pauses, mixing, timeline
+│       ├── video.py             # VideoRenderer Protocol seam
 │       ├── caption_styler.py    # ASS/SRT with mobile safe zones
-│       ├── video_compositor.py  # ffmpeg 9:16 + burn-in subs
-│       └── pipeline_runner.py   # End-to-end + batch manifest
+│       ├── video_compositor.py  # ffmpeg 9:16 + burn-in subs (legacy engine)
+│       ├── engines/             # edge_tts (dev) + gemini (production)
+│       ├── renderers/           # ffmpeg (local) + gemini-omni
+│       └── pipeline_runner.py   # adapt → audio → (video); audiobook default
 ├── insights/                    # Full-corpus platform (JGF-12)
 │   ├── corpus_prep.py           # Streaming CSV → SQLite loop (composes the four below)
 │   ├── minhash.py               # MinHash signatures + banded LSH dedup
@@ -188,15 +192,30 @@ read by `embedding.search`.
 | `FLAGGED_MANUAL_REVIEW` | abuse, rape, murder, assault, suicide | Quarantined but triageable |
 | `PASS` | none | Eligible for TTS/embeddings/UI |
 
-#### `pipeline/micro_drama/`—social video generator
+#### `pipeline/micro_drama/`—audiobook generator (video optional)
 
-`MicroDramaPipeline.process_story` adapts a story into a 28–35s script
-(`ScriptAdapter`, with an SFW compliance filter + sensory substitutions), synthesises
-multi-voice audio with `edge-tts` plus a procedural FFmpeg drone, builds ASS/SRT captions
-(`CaptionStyler`, 1080×1920 with safe margins), and composites a 9:16 H.264 video
-(`VideoCompositor`). `process_batch` writes a `<batch>_manifest.json` marked
-`ready_for_user_approval`. Requires `ffmpeg`, `ffprobe`, and the DejaVu fonts at
-`/usr/share/fonts/truetype/dejavu/`.
+Three independent stages, so the common path never touches video code:
+
+1. `adapt(story)` — `ScriptAdapter` turns a Story (or a raw dict) into a
+   `MicroDramaScript`: dialogue lines, hook, cliffhanger, CTA, tags, with an SFW
+   compliance filter and sensory substitutions.
+2. `produce_audio(script)` / `produce_audiobook(story)` — `AudioComposer` lays
+   the lines on a timeline with pauses and mixes them. It takes a `TTSEngine`
+   (`tts.py`), so it does not know which engine spoke: `engines/edge_tts_engine.py`
+   (free, local, dev) or `engines/gemini_tts_engine.py` (production). Gemini's
+   adapter is stdlib-only, so the core needs no SDK.
+3. `render_video(script, audio)` — optional. Takes a `VideoRenderer`
+   (`video.py`): `renderers/ffmpeg_renderer.py` composes PIL overlays and burns
+   in ASS captions locally; `renderers/gemini_video_renderer.py` drives Gemini
+   Omni. Non-Python renderers (Revideo, Motion Canvas, Shotstack, Motionflare)
+   consume `MicroDramaScript.to_dict()` rather than implementing the Protocol.
+
+`process_batch` writes a `<batch>_manifest.json` marked `ready_for_user_approval`.
+Video needs `ffmpeg`, `ffprobe` and the DejaVu fonts at
+`/usr/share/fonts/truetype/dejavu/`; audio needs `ffmpeg` only. The Gemini
+adapters need `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) and report
+`available() == False` without one, so callers fall back explicitly. See
+`docs/plans/micro-drama-extraction.md` for what is ready to lift into its own repo.
 
 #### `insights/`—full-corpus platform
 
@@ -407,7 +426,8 @@ These are accurate as of this document; treat the code as authoritative:
 - `README.md` shows `python scripts/measure_safety.py --limit …`; `--csv` is required.
 - `README.md` says the web UI serves on `localhost:5000`; `insights.ui` defaults to
   `127.0.0.1:8765`.
-- `pipeline/micro_drama/` is absent from the README tree.
+- `pipeline/micro_drama/` is under-described in the README tree; the seams
+  (`tts.py`, `video.py`, `engines/`, `renderers/`) are not listed there.
 - `README.md`/`COMMENTS.md` describe "GPU-accelerated FAISS"; the search index is a CPU
   `faiss.IndexFlatIP` (no GPU transfer in the query path). See `analysis_outputs/RISKS.md`.
 
