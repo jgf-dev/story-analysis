@@ -21,11 +21,14 @@ from pipeline.micro_drama.caption_styler import CaptionStyler
 from pipeline.micro_drama.video import VideoRenderer
 from pipeline.micro_drama.video_compositor import VideoCompositor
 from pipeline.micro_drama.renderers.ffmpeg_renderer import FfmpegRenderer
-from pipeline.micro_drama.pipeline_runner import (
-    AudioResult,
-    MicroDramaPipeline,
-    MicroDramaResult,
-)
+
+# `pipeline_runner` is resolved lazily in __getattr__ rather than imported here.
+# Importing it eagerly means `python -m pipeline.micro_drama.pipeline_runner`
+# finds the module already in sys.modules and runpy warns that this "may result
+# in unpredictable behaviour". Same code either way; the lazy import just keeps
+# that invocation clean.
+
+_LAZY = {"MicroDramaPipeline", "MicroDramaResult", "AudioResult"}
 
 # Backwards-compatible alias: callers used AudioEngine; it is now AudioComposer,
 # which takes an engine instead of hardcoding edge-tts.
@@ -52,3 +55,11 @@ __all__ = [
     "MicroDramaPipeline",
     "MicroDramaResult",
 ]
+
+
+def __getattr__(name: str):
+    if name in _LAZY:
+        from pipeline.micro_drama import pipeline_runner
+
+        return getattr(pipeline_runner, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

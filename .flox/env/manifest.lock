@@ -45,9 +45,6 @@
         "pkg-path": "uv"
       }
     },
-    "vars": {
-      "ES_URL": "https://stories-ec0351.es.us-east4.gcp.elastic.cloud:443"
-    },
     "hook": {
       "on-activate": "  bun install\n\n  export PYTHON_DIR=\"$FLOX_ENV_PROJECT/.venv\"\n  if [ ! -d \"$PYTHON_DIR\" ]; then\n    echo \"Creating python virtual environment in $PYTHON_DIR\"\n    uv venv \"$PYTHON_DIR\"\n  fi\n\n  (\n    source \"$PYTHON_DIR/bin/activate\"\n    uv sync\n  )\n\n"
     },

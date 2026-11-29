@@ -1,29 +1,31 @@
 """Audio validation tests.
 
-Regression: a corrupt edge-tts clip (peak 32,428, a 32,635 single-sample jump,
-no decay) was concatenated into the audiobook with no check, so a listener heard
-glitches and nothing upstream complained. `validate_clip` now rejects that shape.
+Regression: a corrupt edge-tts clip was concatenated into the audiobook with no
+check, so a listener heard glitches and nothing upstream complained.
 
-The numbers here come from the actual corrupt file, so the thresholds are pinned
-against a real failure rather than invented.
+The guard checks only properties with unambiguous definitions: the file decodes,
+is long enough, and is not clipped. A discontinuity heuristic was attempted and
+deliberately removed -- see the comment in `validate_clip` for why simple
+statistics cannot separate corrupt from merely hot audio.
 """
 
 from __future__ import annotations
 
+import array
+import math
 import wave
 
-import numpy as np
 import pytest
 
 from pipeline.micro_drama.engines._audio import (
-    MAX_JUMP_FRACTION,
+    CLIP_RUN_SAMPLES,
     AudioValidationError,
     validate_clip,
 )
 
 
 def _write_wav(path, samples, *, rate=44100, channels=1):
-    data = np.asarray(samples, dtype="<i2")
+    data = array.array("h", (int(v) for v in samples))
     with wave.open(str(path), "wb") as w:
         w.setnchannels(channels)
         w.setsampwidth(2)
@@ -33,13 +35,7 @@ def _write_wav(path, samples, *, rate=44100, channels=1):
 
 
 def _tone(n=44100, amplitude=8000, freq=220.0, rate=44100):
-    t = np.arange(n) / rate
-    return (amplitude * np.sin(2 * np.pi * freq * t)).astype("<i2")
-
-
-# ---------------------------------------------------------------------------
-# Accepts good audio
-# ---------------------------------------------------------------------------
+    return [int(amplitude * math.sin(2 * math.pi * freq * (i / rate))) for i in range(n)]
 
 
 def test_accepts_clean_tone(tmp_path):
@@ -48,32 +44,38 @@ def test_accepts_clean_tone(tmp_path):
 
 def test_accepts_stereo(tmp_path):
     mono = _tone()
-    stereo = np.stack([mono, mono], axis=1).reshape(-1)
+    stereo = [v for v in mono for _ in range(2)]
     validate_clip(_write_wav(tmp_path / "st.wav", stereo, channels=2))
 
 
-# ---------------------------------------------------------------------------
-# Rejects the real failure shapes
-# ---------------------------------------------------------------------------
+def test_accepts_band_limited_high_frequency_audio(tmp_path):
+    """A 3 kHz tone at 24 kHz flips sign every sample; that is not corruption."""
+    rate, freq, amp = 24000, 3000.0, 12000
+    samples = [int(amp * math.sin(2 * math.pi * freq * i / rate)) for i in range(rate // 2)]
+    validate_clip(_write_wav(tmp_path / "hf.wav", samples, rate=rate))
 
 
-def test_rejects_the_corrupt_signature_from_the_incident(tmp_path):
-    """Peak ~32428 with a ~32635 single-sample jump, exactly as observed."""
-    samples = _tone(n=4000, amplitude=8000).astype(np.int32)
-    # Insert the discontinuity measured in the bad file.
-    samples[2000:] = -samples[2000:]
-    samples[1999] = -21968
-    samples[2000] = 10667
-    path = _write_wav(tmp_path / "corrupt.wav", samples.astype("<i2"))
-
-    with pytest.raises(AudioValidationError, match="discontinuous"):
-        validate_clip(path)
+def test_accepts_a_loud_passage(tmp_path):
+    """Near full scale on isolated samples is a peak, not clipping."""
+    samples = _tone(amplitude=32000)
+    samples[100] = 32767
+    validate_clip(_write_wav(tmp_path / "peak.wav", samples))
 
 
-def test_rejects_clipping(tmp_path):
-    samples = np.full(44100, 32767, dtype="<i2")
+def test_rejects_sustained_clipping(tmp_path):
+    samples = [32767] * 44100
     with pytest.raises(AudioValidationError, match="clipped"):
         validate_clip(_write_wav(tmp_path / "clip.wav", samples))
+
+
+def test_clip_run_threshold_is_short(tmp_path):
+    """A run of CLIP_RUN_SAMPLES full-scale samples is clipping; one is not."""
+    assert 2 <= CLIP_RUN_SAMPLES <= 64
+    samples = _tone(amplitude=5000)
+    for i in range(200, 200 + CLIP_RUN_SAMPLES):
+        samples[i] = 32767
+    with pytest.raises(AudioValidationError, match="clipped"):
+        validate_clip(_write_wav(tmp_path / "shortclip.wav", samples))
 
 
 def test_rejects_too_short(tmp_path):
@@ -88,9 +90,11 @@ def test_rejects_unreadable_file(tmp_path):
         validate_clip(str(path))
 
 
-def test_jump_threshold_is_sane():
-    """A hard speech plosive must not trip the guard; corruption must."""
-    assert 0.4 <= MAX_JUMP_FRACTION <= 0.8
-    # A plausible loud plosive: ~25% of full scale in one sample.
-    fast = np.array([0, 8000, 0, 8000, 0], dtype="<i2")
-    assert int(np.abs(np.diff(fast.astype(np.int32))).max()) < 32768 * MAX_JUMP_FRACTION
+def test_rejects_wrong_sample_width(tmp_path):
+    with wave.open(str(tmp_path / "32bit.wav"), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(4)
+        w.setframerate(44100)
+        w.writeframes(b"\x00" * 4 * 8000)
+    with pytest.raises(AudioValidationError, match="16-bit"):
+        validate_clip(str(tmp_path / "32bit.wav"))

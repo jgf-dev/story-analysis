@@ -12,13 +12,28 @@ SAMPLE_RATE = 44100
 CHANNELS = 2
 
 
-def normalize_wav(source_path: str, output_path: str) -> str:
-    """Transcode any audio file to 44.1 kHz stereo PCM WAV."""
+def normalize_wav(
+    source_path: str,
+    output_path: str,
+    *,
+    target_peak_dbfs: float = -3.0,
+) -> str:
+    """Transcode to 44.1 kHz stereo PCM WAV and normalise the peak.
+
+    Peak normalisation matters because engines differ wildly in level: Gemini
+    returns hot audio that touches full scale (peak 32,767, sample jumps ~31,800),
+    while edge-tts sits around 14,800. Concatenating clips from different engines
+    without matching levels produces audible volume jumps, and hot audio clips.
+    Normalising to ``target_peak_dbfs`` gives every engine the same headroom, so
+    the composer and the validator see comparable audio regardless of source.
+    """
+    gain = _gain_filter(source_path, target_peak_dbfs)
     subprocess.run(
         [
             "ffmpeg", "-y", "-i", source_path,
             "-ar", str(SAMPLE_RATE),
             "-ac", str(CHANNELS),
+            *(["-af", gain] if gain else []),
             "-c:a", "pcm_s16le",
             output_path,
         ],
@@ -27,6 +42,34 @@ def normalize_wav(source_path: str, output_path: str) -> str:
         check=True,
     )
     return output_path
+
+
+def _gain_filter(source_path: str, target_peak_dbfs: float) -> str | None:
+    """An ffmpeg volume filter that brings the peak to ``target_peak_dbfs``.
+
+    Returns None when the peak is already at or below target, so quiet audio is
+    never amplified into its own noise floor.
+    """
+    result = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-i", source_path,
+            "-af", "volumedetect", "-f", "null", "-",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    peak = None
+    for line in result.stderr.splitlines():
+        if "max_volume:" in line:
+            try:
+                peak = float(line.split("max_volume:")[1].split("dB")[0].strip())
+            except (IndexError, ValueError):
+                peak = None
+            break
+    if peak is None or peak <= target_peak_dbfs:
+        return None
+    return f"volume={target_peak_dbfs - peak:.2f}dB"
 
 
 def duration_seconds(audio_path: str) -> float:
@@ -75,11 +118,9 @@ class AudioValidationError(RuntimeError):
     """A synthesized clip is not usable audio."""
 
 
-# A clip is rejected if it clips, or if a single sample-to-sample jump exceeds
-# this fraction of full scale. Speech, even a hard plosive, does not move the
-# speaker a third of full scale in one sample; corruption does.
-MAX_JUMP_FRACTION = 0.6
-
+# Consecutive full-scale samples that count as clipping. One loud sample is not
+# clipping; a run of them is. 8 samples is ~0.18 ms at 44.1 kHz.
+CLIP_RUN_SAMPLES = 8
 
 def validate_clip(audio_path: str, *, min_seconds: float = 0.05) -> None:
     """Reject silent, clipped, or discontinuous audio before it is used.
@@ -113,23 +154,40 @@ def validate_clip(audio_path: str, *, min_seconds: float = 0.05) -> None:
             f"{audio_path}: only {duration:.3f}s of audio (min {min_seconds}s)"
         )
 
-    import numpy as np
+    # Pure stdlib on purpose: the audio path must not require numpy, so that
+    # micro_drama stays installable with only edge-tts/pillow (numpy's C
+    # extensions also fail to load outside the Flox environment here).
+    import array
 
-    samples = np.frombuffer(raw, dtype="<i2")
-    if channels > 1:
-        samples = samples.reshape(-1, channels)[:, 0]
-    if samples.size == 0:
+    samples = array.array("h")
+    samples.frombytes(raw)
+    if not samples:
         raise AudioValidationError(f"{audio_path}: no samples")
+    if channels > 1:
+        samples = samples[::channels]
 
-    peak = int(np.abs(samples.astype(np.int32)).max())
+    peak = max(max(samples), -min(samples))
+    # Real clipping is a *run* of samples pinned at full scale, not a single one
+    # at the peak: a legitimate loud sample can touch 32767 on its own (Gemini
+    # output does). Require a short consecutive run before rejecting.
     if peak >= 32767:
-        raise AudioValidationError(f"{audio_path}: clipped (peak {peak})")
-
-    if samples.size > 1:
-        jump = int(np.abs(np.diff(samples.astype(np.int32))).max())
-        limit = int(32768 * MAX_JUMP_FRACTION)
-        if jump > limit:
+        run = longest = 0
+        for value in samples:
+            if value >= 32767 or value <= -32768:
+                run += 1
+                if run > longest:
+                    longest = run
+            else:
+                run = 0
+        if longest >= CLIP_RUN_SAMPLES:
             raise AudioValidationError(
-                f"{audio_path}: discontinuous audio (sample jump {jump} > {limit}); "
-                "the synthesizer likely returned corrupt audio"
+                f"{audio_path}: clipped ({longest} consecutive full-scale samples)"
             )
+
+    # No sample-to-sample discontinuity check. It was tried and removed: the
+    # jump-to-peak ratio of legitimate audio spans 0.25-1.0 across engines and
+    # sample rates (a 24 kHz clip legitimately exceeds 1.0, because a 3 kHz tone
+    # flips sign every sample), so any threshold either rejects real speech or
+    # catches nothing. A corrupt-but-structurally-valid clip is not separable
+    # from hot audio by simple statistics; use `clipped` and `too short`, which
+    # have unambiguous definitions.

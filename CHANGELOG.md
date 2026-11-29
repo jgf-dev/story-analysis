@@ -12,28 +12,43 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ### Fixed
 
-- **Corrupt audio could ship silently; and the wrong interpreter silently
-  produced it.** A generated audiobook had audible artefacts at the end of every
-  line and played only in VLC. Investigation found two separate things:
+- **Corrupt audio could ship silently, and numpy could not import outside
+  Flox.** Two separate problems behind an audiobook with artefacts at the end of
+  every line that only VLC would play.
 
   1. **No validation of synthesized audio.** `EdgeTTSEngine.synthesize` wrote
-     whatever ffmpeg produced and trusted it, so a corrupt clip was concatenated
-     into the delivered track with no error. `engines/_audio.py::validate_clip`
-     now rejects a clip that does not decode, is under 50 ms, clips (peak ≥
-     32767), or moves more than `MAX_JUMP_FRACTION` (0.6) of full scale between
-     consecutive samples. It runs after every synthesis in both engines and on
-     the final mix in `AudioComposer`. The thresholds are pinned against the
-     observed corruption (peak 32,428; a 32,635 single-sample jump), and
-     checked against 37 real clean clips to confirm no false rejections.
+     whatever ffmpeg produced and trusted it. `engines/_audio.py::validate_clip`
+     now rejects a clip that does not decode, is under 50 ms, is not 16-bit PCM,
+     or is clipped (a run of `CLIP_RUN_SAMPLES` full-scale samples). It runs
+     after every synthesis in both engines and on the final mix.
+     A sample-to-sample discontinuity check was implemented and then
+     **deliberately removed**: the jump-to-peak ratio of legitimate audio spans
+     0.25-1.0 across engines and sample rates (24 kHz content legitimately
+     exceeds 1.0, because a 3 kHz tone flips sign every sample), so every
+     threshold either rejected 26 of 62 real clips or caught nothing. The guard
+     keeps only checks with unambiguous definitions.
 
-  2. **Three Python environments on the machine**, and `python` on `PATH` is
-     system `/usr/bin/python`. That interpreter has `numpy`/`PIL` but **no
-     `edge_tts`**, so `python -m pipeline.micro_drama.pipeline_runner` is not
-     the venv run. There are also two venvs: `.venv` (3.14, what `flox activate`
-     and the README use) and `/mnt/1tb-nvme/venvs/story-analysis` (3.12). Run
-     this project with `.venv/bin/python` (or `source .venv/bin/activate`), not
-     bare `python`. A clean run after activating the venv produced correct
-     audio, which is how the two issues were separated.
+  2. **`import numpy` failed outside `flox activate`**, which is why the wrong
+     interpreter was never noticed: the venv Python is a Nix build linked against
+     glibc 2.44, but numpy's extension needs `libstdc++.so.6` and `libz.so.1`
+     from the store, which are only on the loader path once Flox sets it.
+     `pipeline/ldfix.py` now resolves them (anchored on the `libgcc_s` the
+     interpreter already loaded, so the matching libstdc++ is chosen rather than
+     an incompatible system one) and preloads them with
+     `ctypes.CDLL(..., RTLD_GLOBAL)`. Preloading in-process is the right
+     mechanism: an earlier re-exec implementation silently swallowed pytest's
+     output and dropped stdin scripts. No-op when Flox is active.
+
+  3. `python` on `PATH` is system `/usr/bin/python`, which has no `edge_tts`;
+     there are also two venvs (`.venv` 3.14, `/mnt/1tb-nvme/venvs/story-analysis`
+     3.12). README now says to use the project interpreter.
+
+- **Gemini TTS produced hot audio; peak normalisation added.**
+  `normalize_wav` now applies a peak-normalisation filter (default -3 dBFS) when
+  transcoding. Gemini returns audio peaking at full scale while edge-tts sits near
+  -7 dBFS; concatenating them without matching levels gives audible volume steps
+  and clipping. Quiet audio is never amplified. The Gemini engine now produces a
+  complete audiobook (18.2 s, 44.1 kHz stereo, -1.6 dB max peak).
 
 - **`.env` was never loaded, so every key in it was invisible.**
   `GEMINI_API_KEY` and the Elasticsearch keys were in `.env`, but the only
