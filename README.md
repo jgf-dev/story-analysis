@@ -205,6 +205,13 @@ Keys:
 
 ## Usage
 
+> **Use the project's interpreter, not bare `python`.** `python` on `PATH` is
+> usually system `/usr/bin/python`, which does not have this project's packages
+> (`edge_tts` in particular). Either run `flox activate` first, or call
+> `.venv/bin/python` explicitly. Running the wrong interpreter is silent until a
+> missing module turns up, and a stray interpreter can produce audio that plays
+> in some players but not others.
+
 ### Running the Pipeline
 
 Process a batch of stories:

@@ -69,3 +69,67 @@ def ffmpeg_available() -> bool:
     import shutil
 
     return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+class AudioValidationError(RuntimeError):
+    """A synthesized clip is not usable audio."""
+
+
+# A clip is rejected if it clips, or if a single sample-to-sample jump exceeds
+# this fraction of full scale. Speech, even a hard plosive, does not move the
+# speaker a third of full scale in one sample; corruption does.
+MAX_JUMP_FRACTION = 0.6
+
+
+def validate_clip(audio_path: str, *, min_seconds: float = 0.05) -> None:
+    """Reject silent, clipped, or discontinuous audio before it is used.
+
+    Regression: a corrupt edge-tts clip was concatenated into the final track
+    with no check at all, so a listener heard glitches and nothing upstream
+    complained. This turns a bad clip into a loud failure naming the file
+    instead of a silent artefact in the delivered audio.
+
+    Checks, in order: the file decodes, is long enough, does not clip, and has
+    no sample-to-sample discontinuity above ``MAX_JUMP_FRACTION`` of full scale.
+    """
+    import wave
+
+    try:
+        with wave.open(audio_path, "rb") as wav:
+            frames = wav.getnframes()
+            channels = wav.getnchannels()
+            sampwidth = wav.getsampwidth()
+            raw = wav.readframes(frames)
+    except (wave.Error, EOFError) as exc:
+        raise AudioValidationError(f"{audio_path}: not a readable WAV ({exc})") from exc
+
+    if sampwidth != 2:
+        raise AudioValidationError(
+            f"{audio_path}: expected 16-bit PCM, got {sampwidth * 8}-bit"
+        )
+    duration = frames / float(wav.getframerate()) if frames else 0.0
+    if duration < min_seconds:
+        raise AudioValidationError(
+            f"{audio_path}: only {duration:.3f}s of audio (min {min_seconds}s)"
+        )
+
+    import numpy as np
+
+    samples = np.frombuffer(raw, dtype="<i2")
+    if channels > 1:
+        samples = samples.reshape(-1, channels)[:, 0]
+    if samples.size == 0:
+        raise AudioValidationError(f"{audio_path}: no samples")
+
+    peak = int(np.abs(samples.astype(np.int32)).max())
+    if peak >= 32767:
+        raise AudioValidationError(f"{audio_path}: clipped (peak {peak})")
+
+    if samples.size > 1:
+        jump = int(np.abs(np.diff(samples.astype(np.int32))).max())
+        limit = int(32768 * MAX_JUMP_FRACTION)
+        if jump > limit:
+            raise AudioValidationError(
+                f"{audio_path}: discontinuous audio (sample jump {jump} > {limit}); "
+                "the synthesizer likely returned corrupt audio"
+            )

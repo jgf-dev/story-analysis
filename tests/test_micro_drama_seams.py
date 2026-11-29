@@ -201,6 +201,9 @@ def test_gemini_extracts_and_wraps_pcm(tmp_path):
     engine._write_wav = staticmethod(fake_write)  # type: ignore[assignment]
     mod.normalize_wav = lambda src, dst: dst  # type: ignore[assignment]
     mod.duration_seconds = lambda p: 0.1  # type: ignore[assignment]
+    # ffmpeg is stubbed, so there is no real file to validate; validation has
+    # its own tests in test_audio_validation.py.
+    mod.validate_clip = lambda p, **kw: None  # type: ignore[assignment]
 
     dur = asyncio.run(engine.synthesize("hi", "NARRATOR", str(tmp_path / "out.wav")))
     assert dur == 0.1
@@ -274,7 +277,11 @@ def test_gemini_video_polls_until_done_and_downloads():
     assert len(sleeps) == 1  # slept once between the two polls
 
 
-def test_gemini_video_requires_key():
+def test_gemini_video_requires_key(monkeypatch):
+    # .env may supply a real key, so clear it explicitly: this test is about the
+    # no-key path, not about what happens to be configured on the machine.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     renderer = GeminiVideoRenderer(api_key=None)
     script = MicroDramaScript(
         story_id="1", title="T", trope="X", hook_headline="H", hook_first_line="F",

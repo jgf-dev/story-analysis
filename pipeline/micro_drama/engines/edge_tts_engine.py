@@ -16,6 +16,7 @@ from pipeline.micro_drama.engines._audio import (
     duration_seconds,
     ffmpeg_available,
     normalize_wav,
+    validate_clip,
 )
 from pipeline.micro_drama.tts import VoiceProfile
 
@@ -64,4 +65,5 @@ class EdgeTTSEngine:
         finally:
             if os.path.exists(temp_mp3):
                 os.remove(temp_mp3)
+        validate_clip(output_path)
         return duration_seconds(output_path)

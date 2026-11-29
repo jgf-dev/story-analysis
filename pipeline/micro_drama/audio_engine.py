@@ -18,6 +18,7 @@ from typing import Union
 from pipeline.micro_drama.engines._audio import (
     duration_seconds,
     make_silence,
+    validate_clip,
 )
 from pipeline.micro_drama.engines.edge_tts_engine import EdgeTTSEngine
 from pipeline.micro_drama.models import (
@@ -173,6 +174,7 @@ class AudioComposer:
         )
         final_path = os.path.join(self.work_dir, output_filename)
         self._concat(clip_files, final_path)
+        validate_clip(final_path)
         return ComposedAudio(
             full_audio_path=final_path,
             full_duration_sec=duration_seconds(final_path),
@@ -196,6 +198,7 @@ class AudioComposer:
         ambient_path = self._ambient(raw_dur, os.path.join(self.work_dir, "ambient_drone.wav"))
         final_path = os.path.join(self.work_dir, output_filename)
         self._mix(raw_path, ambient_path, final_path)
+        validate_clip(final_path)
 
         return ComposedAudio(
             full_audio_path=final_path,

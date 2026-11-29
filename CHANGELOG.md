@@ -12,6 +12,29 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ### Fixed
 
+- **Corrupt audio could ship silently; and the wrong interpreter silently
+  produced it.** A generated audiobook had audible artefacts at the end of every
+  line and played only in VLC. Investigation found two separate things:
+
+  1. **No validation of synthesized audio.** `EdgeTTSEngine.synthesize` wrote
+     whatever ffmpeg produced and trusted it, so a corrupt clip was concatenated
+     into the delivered track with no error. `engines/_audio.py::validate_clip`
+     now rejects a clip that does not decode, is under 50 ms, clips (peak ≥
+     32767), or moves more than `MAX_JUMP_FRACTION` (0.6) of full scale between
+     consecutive samples. It runs after every synthesis in both engines and on
+     the final mix in `AudioComposer`. The thresholds are pinned against the
+     observed corruption (peak 32,428; a 32,635 single-sample jump), and
+     checked against 37 real clean clips to confirm no false rejections.
+
+  2. **Three Python environments on the machine**, and `python` on `PATH` is
+     system `/usr/bin/python`. That interpreter has `numpy`/`PIL` but **no
+     `edge_tts`**, so `python -m pipeline.micro_drama.pipeline_runner` is not
+     the venv run. There are also two venvs: `.venv` (3.14, what `flox activate`
+     and the README use) and `/mnt/1tb-nvme/venvs/story-analysis` (3.12). Run
+     this project with `.venv/bin/python` (or `source .venv/bin/activate`), not
+     bare `python`. A clean run after activating the venv produced correct
+     audio, which is how the two issues were separated.
+
 - **`.env` was never loaded, so every key in it was invisible.**
   `GEMINI_API_KEY` and the Elasticsearch keys were in `.env`, but the only
   `load_dotenv()` call lived in `scripts/archived/decompress_reindex.py`, which

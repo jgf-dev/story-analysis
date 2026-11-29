@@ -28,7 +28,12 @@ import urllib.error
 import urllib.request
 import wave
 
-from pipeline.micro_drama.engines._audio import duration_seconds, ffmpeg_available, normalize_wav
+from pipeline.micro_drama.engines._audio import (
+    duration_seconds,
+    ffmpeg_available,
+    normalize_wav,
+    validate_clip,
+)
 from pipeline.micro_drama.tts import VoiceProfile
 
 DEFAULT_MODEL = "gemini-3.8-flash-tts"
@@ -155,4 +160,5 @@ class GeminiTTSEngine:
         finally:
             if os.path.exists(raw_wav):
                 os.remove(raw_wav)
+        validate_clip(output_path)
         return duration_seconds(output_path)
