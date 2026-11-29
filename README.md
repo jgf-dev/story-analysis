@@ -180,15 +180,19 @@ When you run `flox activate`, `.flox/env/manifest.toml` automatically provisions
 
 ### Environment Configuration
 
-Create a `.env` file with the required API keys:
+Create a `.env` file with the API keys you need. It is gitignored and loaded
+automatically on `import pipeline` (`pipeline/env.py`), so no `export` is needed:
 
 ```bash
 cp .env.example .env
 # Edit .env with your API keys
 ```
 
-API keys (none are required for the offline vector-search sample path):
+Keys:
 
+- `GEMINI_API_KEY`: Gemini API key. Needed for `--engine gemini` and the Gemini
+  video renderer; the edge-tts engine needs no key. `GOOGLE_API_KEY` is accepted
+  as a fallback.
 - `HYDRA_DB_API_KEY`: Database API key
 - `ES_HOST`: Elasticsearch host URL
 - `ES_KB_HOST`: Elasticsearch Knowledge Base host URL

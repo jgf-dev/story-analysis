@@ -10,6 +10,18 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ## [Unreleased]
 
+### Fixed
+
+- **`.env` was never loaded, so every key in it was invisible.**
+  `GEMINI_API_KEY` and the Elasticsearch keys were in `.env`, but the only
+  `load_dotenv()` call lived in `scripts/archived/decompress_reindex.py`, which
+  nothing imports. `pipeline/env.py::load_environment()` now runs on
+  `import pipeline` (which every entrypoint does), so `--engine gemini` and the
+  Gemini video renderer find their key without an `export`. `dotenv` stays an
+  application-level concern — `micro_drama` remains extractable and keeps reading
+  `os.environ` at call time. Added `.env.example`, which the README told you to
+  copy but did not exist, and documented `GEMINI_API_KEY` there and in the README.
+
 ### Changed
 
 - **Micro-drama gained a TTS seam and a video seam; audiobook is now the default
