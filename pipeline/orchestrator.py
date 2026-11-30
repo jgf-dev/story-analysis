@@ -23,7 +23,9 @@ class PipelineOrchestrator:
     def process_raw_story(self, raw: RawStory) -> ProcessedStory:
         """Run complete single-story transformation and auditing pipeline."""
         analysis = analyze_story(raw)
-        decision = self.deduplicator.process_story(raw.id, analysis.clean_text)
+        decision = self.deduplicator.process_story(
+            raw.id, analysis.clean_text, quality_score=analysis.quality.total_score
+        )
         metrics = analysis.metrics
 
         return ProcessedStory(
@@ -51,10 +53,15 @@ class PipelineOrchestrator:
             story = self.process_raw_story(raw)
             processed.append(story)
 
-        # duplicate_count is the final cluster size minus one, which is only known
-        # once every story in the batch has been deduplicated. Backfill it here
-        # rather than in process_raw_story, where the cluster is still growing.
+        # Canonical selection and duplicate_count both depend on the *finished*
+        # cluster, which is only known once every story has been deduplicated.
+        # Elect the highest-scoring member of each cluster, then apply the result
+        # to the already-built ProcessedStory objects.
+        self.deduplicator.elect_canonicals()
         for story in processed:
+            canonical_id = self.deduplicator.canonical_of(story.id)
+            story.cluster_id = canonical_id
+            story.is_canonical = canonical_id == story.id
             story.duplicate_count = self.deduplicator.duplicate_count(story.id)
         return processed
 

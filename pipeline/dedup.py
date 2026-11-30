@@ -100,16 +100,21 @@ class StoryDeduplicator:
         self._cluster_signatures: Dict[str, Tuple[List[int], Set[str]]] = {}
         self._clusters: Dict[str, List[str]] = {}  # canonical_id -> [member_ids]
         self._cluster_of: Dict[str, str] = {}  # member_id -> canonical_id
+        self._scores: Dict[str, float] = {}  # member_id -> quality score
 
-    def process_story(self, story_id: str, text: str) -> DedupDecision:
+    def process_story(self, story_id: str, text: str, quality_score: float = 0.0) -> DedupDecision:
         """Evaluate one story for deduplication.
 
-        Canonical selection is first-seen: the earliest arrival in a duplicate
-        cluster is its canonical Story. Quality-ranked selection is a separate,
-        deliberate change (STO-1248), so this signature no longer offers a
-        quality score it would ignore.
+        The returned decision is provisional: canonical selection is *score
+        based* (INGESTION_SPECIFICATION Stage 4), but a cluster is still growing
+        while the batch runs, so the winner can change when a better copy
+        arrives. Call :meth:`elect_canonicals` once the batch is complete; it
+        re-points each cluster at its highest-scoring member and reports what
+        changed. Until then the first-seen member is canonical, so a single
+        ``process_story`` call is still usable on its own.
         """
         exact_h = compute_exact_hash(text)
+        self._scores[story_id] = quality_score
 
         # 1. Exact duplicate check
         if exact_h in self._exact_hash_map:
@@ -151,6 +156,39 @@ class StoryDeduplicator:
         if canonical_id is None:
             return 0
         return len(self._clusters.get(canonical_id, ())) - 1
+
+    def canonical_of(self, story_id: str) -> str | None:
+        """The canonical id of this story's cluster, or None if never seen."""
+        return self._cluster_of.get(story_id)
+
+    def is_canonical(self, story_id: str) -> bool:
+        return self._cluster_of.get(story_id) == story_id
+
+    def elect_canonicals(self) -> Dict[str, str]:
+        """Re-point every cluster at its highest-scoring member.
+
+        INGESTION_SPECIFICATION Stage 4: "Highest score among cluster members is
+        elected ``is_canonical = True``". Run this once the batch is complete;
+        it is a no-op when the first-seen member already scores highest.
+
+        Ties keep the first-seen member, so behaviour is deterministic and
+        unchanged for equal scores.
+
+        Returns a mapping of ``old_canonical_id -> new_canonical_id`` for the
+        clusters whose winner changed, so callers can report what moved.
+        """
+        moved: Dict[str, str] = {}
+        for old_canonical, members in list(self._clusters.items()):
+            # max() with a stable key over arrival order keeps ties first-seen.
+            best = max(members, key=lambda sid: (self._scores.get(sid, 0.0), -members.index(sid)))
+            if best == old_canonical:
+                continue
+            self._clusters[best] = members
+            del self._clusters[old_canonical]
+            for member in members:
+                self._cluster_of[member] = best
+            moved[old_canonical] = best
+        return moved
 
     @staticmethod
     def extract_series_metadata(title: str) -> Dict[str, Any]:

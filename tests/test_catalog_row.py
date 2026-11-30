@@ -233,11 +233,21 @@ def test_dedup_decision_is_returned_with_the_hash():
     assert _HEX64.match(decision.exact_hash)
 
 
-def test_process_story_no_longer_accepts_a_discarded_quality_score():
-    dedup = StoryDeduplicator()
+def test_quality_score_is_honoured_not_discarded():
+    """The score used to be accepted and ignored; now it drives canonical choice.
 
-    with pytest.raises(TypeError):
-        dedup.process_story("id_1", "some text", quality_score=90.0)
+    Regression guard: an earlier fix removed the parameter because it did
+    nothing. It is back, and this time it decides the winner.
+    """
+    dedup = StoryDeduplicator()
+    text = "Some text that will appear in two copies for this test."
+
+    dedup.process_story("first", text, quality_score=10.0)
+    dedup.process_story("better", text, quality_score=90.0)
+    dedup.elect_canonicals()
+
+    assert dedup.canonical_of("better") == "better"
+    assert dedup.canonical_of("first") == "better"
 
 
 def test_dedup_decision_hash_survives_the_orchestrator_seam():
@@ -331,3 +341,99 @@ def test_orchestrator_populates_duplicate_count_after_a_batch():
     assert by_id["2"].duplicate_count == 2
     assert by_id["3"].duplicate_count == 2
     assert by_id["4"].duplicate_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Canonical selection is score-based (INGESTION_SPECIFICATION Stage 4 step 3)
+# ---------------------------------------------------------------------------
+
+
+def test_highest_scoring_member_becomes_canonical():
+    """The spec elects the best member, not the first to arrive."""
+    dedup = StoryDeduplicator()
+    text = "The mountain air had turned bitter by four in the afternoon."
+
+    dedup.process_story("low", text, quality_score=40.0)
+    dedup.process_story("high", text, quality_score=95.0)
+    dedup.process_story("mid", text, quality_score=70.0)
+
+    changed = dedup.elect_canonicals()
+    assert changed == {"low": "high"}
+
+    # Every member now points at the high-scoring story.
+    for sid in ("low", "high", "mid"):
+        assert dedup.canonical_of(sid) == "high"
+    assert dedup.is_canonical("high") is True
+    assert dedup.is_canonical("low") is False
+
+
+def test_equal_scores_keep_first_seen():
+    """Ties must be deterministic and preserve existing behaviour."""
+    dedup = StoryDeduplicator()
+    text = "An ordinary sentence about the weather and the sea."
+
+    dedup.process_story("first", text, quality_score=50.0)
+    dedup.process_story("second", text, quality_score=50.0)
+
+    assert dedup.elect_canonicals() == {}
+    assert dedup.canonical_of("first") == "first"
+    assert dedup.is_canonical("second") is False
+
+
+def test_election_keeps_duplicate_count_correct():
+    dedup = StoryDeduplicator()
+    text = "A sentence that will be duplicated three times over here."
+
+    dedup.process_story("a", text, quality_score=10.0)
+    dedup.process_story("b", text, quality_score=90.0)
+    dedup.process_story("c", text, quality_score=20.0)
+    dedup.elect_canonicals()
+
+    # b is canonical; a and c are its two duplicates.
+    assert dedup.duplicate_count("b") == 2
+    assert dedup.duplicate_count("a") == 2
+
+
+def test_election_does_not_merge_distinct_clusters():
+    dedup = StoryDeduplicator()
+    dedup.process_story("solo", "A completely different tale about mountains.", quality_score=99.0)
+    dedup.process_story("x", "The sea was calm and the boat drifted.", quality_score=10.0)
+    dedup.process_story("y", "The sea was calm and the boat drifted.", quality_score=80.0)
+
+    dedup.elect_canonicals()
+
+    assert dedup.canonical_of("solo") == "solo"
+    assert dedup.canonical_of("y") == "y"
+    assert dedup.is_canonical("x") is False
+
+
+def test_orchestrator_elects_by_quality_not_arrival():
+    """End to end: a better copy arriving second must win the cluster."""
+    low_text = "A perfectly ordinary sentence about the weather and the sea."
+    stories = [
+        RawStory(id="junk", title="Junk", text=low_text),
+        RawStory(id="best", title="Best", text=low_text),
+    ]
+    orchestrator = PipelineOrchestrator()
+    # Give the second story a higher score by stubbing the analyzer.
+    import pipeline.orchestrator as mod
+
+    real = mod.analyze_story
+
+    def scored(raw):
+        analysis = real(raw)
+        if raw.id == "best":
+            object.__setattr__(analysis.quality, "total_score", 99.0)
+        return analysis
+
+    mod.analyze_story = scored
+    try:
+        processed = orchestrator.process_batch(stories)
+    finally:
+        mod.analyze_story = real
+
+    by_id = {s.id: s for s in processed}
+    assert by_id["best"].is_canonical is True
+    assert by_id["junk"].is_canonical is False
+    assert by_id["junk"].cluster_id == "best"
+    assert by_id["best"].duplicate_count == 1

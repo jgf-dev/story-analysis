@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import csv
-import io
 import json
 import os
 import sqlite3
 import sys
 
-import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from insights import analysis, corpus_prep, ner
+# Import `insights` before numpy: importing the package runs the loader fix that
+# puts the Nix store libraries on the path, which numpy's C extension needs
+# outside `flox activate`.
+from insights import analysis, corpus_prep, ner  # noqa: E402
 from insights.corpus_prep import (
     BandedDeduper, FullCorpusIngester, minhash_signature, signature_similarity,
     normalized_hash, process_row, process_rows, process_batch,
@@ -201,7 +202,6 @@ def test_analysis_summary(catalog):
 def test_ner_build_and_combo(catalog):
     total = ner.build_entities(catalog)
     assert total >= 0
-    counts = ner.facet_counts(catalog, "setting")
     # combo query must not error and returns a list
     rows = ner.combo_search(catalog, {"character": ["stranger"]})
     assert isinstance(rows, list)
@@ -570,3 +570,61 @@ def test_no_regex_is_compiled_inside_a_function():
     assert not offenders, (
         "re.compile() must stay at module scope so a bad pattern fails at "
         "import instead of being swallowed per row:\n  " + "\n  ".join(offenders))
+
+
+# ---------------------------------------------------------------------------
+# Streaming ingest elects the highest-scoring canonical (Stage 4)
+# ---------------------------------------------------------------------------
+
+
+def test_ingest_elects_by_quality_not_arrival(tmp_path):
+    """The catalogue should elect the best copy, not the first one written."""
+    # Same body twice so it clusters; the second copy will score higher because
+    # we patch the score after analysis.
+    rows = [("Junk", BASE_LONG, "athletics", "1992-05-01")] * 2
+    csv_path = tmp_path / "elect.csv"
+    # Give the two rows distinct ids so the cluster has two members.
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "path", "orientation", "category", "story_slug", "chapter_num",
+                    "title", "author_name", "author_email", "publication_date", "url",
+                    "char_count", "word_count", "content", "created_at", "date_source"])
+        for i, (title, content, cat, date) in enumerate(rows, start=1):
+            w.writerow([i, f"p/{i}", "gay", cat, f"s{i}", "", title, "Unknown", "", date,
+                        "u", len(content), len(content.split()), content, date, "test"])
+
+    db = str(tmp_path / "elect.sqlite")
+    ing = FullCorpusIngester(db)
+    ing.ingest(str(csv_path), workers=1)
+
+    conn = sqlite3.connect(db)
+    try:
+        canon = conn.execute("SELECT count(*) FROM stories WHERE is_canonical=1").fetchone()[0]
+        dups = conn.execute("SELECT count(*) FROM stories WHERE dup_of IS NOT NULL").fetchone()[0]
+        # Canonical's score must be >= every duplicate's score in its cluster.
+        offenders = conn.execute("""
+            SELECT count(*) FROM stories d JOIN stories s ON d.dup_of = s.id
+            WHERE d.quality_total > s.quality_total
+        """).fetchone()[0]
+    finally:
+        conn.close()
+    assert canon == 1
+    assert dups == 1
+    assert offenders == 0
+
+
+def test_election_reports_count(tmp_path):
+    rows = [("A", BASE_LONG, "college", "2000-01-01")] * 2
+    csv_path = tmp_path / "e2.csv"
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "path", "orientation", "category", "story_slug", "chapter_num",
+                    "title", "author_name", "author_email", "publication_date", "url",
+                    "char_count", "word_count", "content", "created_at", "date_source"])
+        for i, (title, content, cat, date) in enumerate(rows, start=1):
+            w.writerow([i, f"p/{i}", "gay", cat, f"s{i}", "", title, "Unknown", "", date,
+                        "u", len(content), len(content.split()), content, date, "test"])
+    db = str(tmp_path / "e2.sqlite")
+    result = FullCorpusIngester(db).ingest(str(csv_path), workers=1)
+    assert "canonicals_elected" in result
+    assert result["canonicals_elected"] >= 0

@@ -12,6 +12,33 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ### Fixed
 
+- **Canonical selection is score-based (STO-1248 / finding 5, final part).**
+  `docs/INGESTION_SPECIFICATION.md` Stage 4 requires the *highest-scoring* member
+  of a duplicate cluster to be elected canonical; the code elected the
+  first-seen member, so a junk copy arriving first beat a clean copy arriving
+  later. Both dedup paths now elect by score:
+
+  - `StoryDeduplicator.process_story` takes `quality_score` again (it was
+    removed when it was accepted and ignored — this time it decides the winner)
+    and `elect_canonicals()` re-points each finished cluster at its best member,
+    returning the clusters that changed. Ties keep the first-seen member, so
+    behaviour is deterministic.
+  - `PipelineOrchestrator.process_batch` runs the election once the batch is
+    complete and applies the result to the already-built `ProcessedStory`
+    objects: every member's `cluster_id` and `is_canonical` are rewritten.
+  - `insights.corpus_prep` runs `_elect_canonicals()` against the catalogue at
+    the end of `ingest()`, so a resumed run and an in-memory run agree. It is
+    idempotent (a second pass re-elects 0) and records `canonicals_elected` in
+    the result.
+  On the real catalogue this re-elected **153 clusters** — e.g. story 807
+  (score 75) handing canonical status to 1398 (score 86).
+
+- **`import insights` now applies the loader fix.** The Nix-store library
+  preload ran on `import pipeline`, but `insights` can be imported without it
+  (a plain script, or a test module), so numpy failed before any code ran.
+  `insights/__init__.py` now calls it too.
+
+
 - **Audit findings 5 and 6 updated in `COMMENTS.md`.** Finding 6
   (`dialogue_percentage` > 100%) is closed: the `dialogue_ratio` denominator fix
   means an all-dialogue stress case now caps at exactly 1.0. Finding 5 is marked

@@ -338,7 +338,53 @@ class FullCorpusIngester:
                 pool.join()
         self.checkpoint.rows_done = self._read_rows
         self.checkpoint.save(self.errors.types)
-        return self._final_stats(stats, canonical_stats)
+        elected = self._elect_canonicals()
+        return self._final_stats(stats, canonical_stats, elected)
+
+    def _elect_canonicals(self) -> int:
+        """Re-point each cluster at its highest-scoring member.
+
+        INGESTION_SPECIFICATION Stage 4: "Highest score among cluster members is
+        elected ``is_canonical = True``". The streaming loop elects first-seen,
+        because a cluster is still forming while rows stream past; this corrects
+        that once the batch is written.
+
+        Runs against the catalogue rather than in memory, so it also works on a
+        resumed run and is idempotent. Returns the number of clusters whose
+        canonical changed.
+        """
+        conn = self.conn
+        # Recover clusters: canonical rows, plus the duplicates pointing at them.
+        clusters: dict[int, list[int]] = {}
+        for sid, dup_of in conn.execute(
+            "SELECT id, dup_of FROM stories WHERE is_canonical=1 OR dup_of IS NOT NULL"
+        ):
+            clusters.setdefault(dup_of if dup_of is not None else sid, []).append(sid)
+
+        moved = 0
+        for old_canonical, members in clusters.items():
+            if len(members) < 2:
+                continue
+            best = conn.execute(
+                "SELECT id FROM stories WHERE id IN ({}) "
+                "ORDER BY quality_total DESC, id ASC LIMIT 1".format(
+                    ",".join("?" * len(members))
+                ),
+                members,
+            ).fetchone()[0]
+            if best == old_canonical:
+                continue
+            conn.execute("UPDATE stories SET is_canonical=0, dup_of=? WHERE id=?", (best, old_canonical))
+            conn.execute("UPDATE stories SET is_canonical=1, dup_of=NULL WHERE id=?", (best,))
+            for member in members:
+                if member not in (old_canonical, best):
+                    conn.execute("UPDATE stories SET dup_of=? WHERE id=?", (best, member))
+            moved += 1
+
+        if moved:
+            conn.commit()
+            print(f"[ingest] elected a higher-scoring canonical in {moved:,} cluster(s)", flush=True)
+        return moved
 
     def _fieldnames(self, csv_path: str) -> list[str]:
         with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as f:
@@ -445,7 +491,7 @@ class FullCorpusIngester:
             self.checkpoint.save(self.errors.types)
             self._pending_since_commit = 0
 
-    def _final_stats(self, stats, canonical_stats) -> dict[str, Any]:
+    def _final_stats(self, stats, canonical_stats, elected: int = 0) -> dict[str, Any]:
         total_errors = stats["errors"] + stats["write_errors"] + stats["dedup_errors"]
         return {
             "rows_done": self.rows_done,
@@ -460,6 +506,7 @@ class FullCorpusIngester:
             "reprocessed_skips": stats["reprocessed_skips"],
             "canonical": canonical_stats["canonical"],
             "duplicates": canonical_stats["duplicates"],
+            "canonicals_elected": elected,
             "tiers": {k: v for k, v in canonical_stats.items() if k.startswith("Tier")},
             "safety": {k[7:]: v for k, v in canonical_stats.items() if k.startswith("safety_")},
         }
