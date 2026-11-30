@@ -12,6 +12,13 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ### Fixed
 
+- **Audit findings 5 and 6 updated in `COMMENTS.md`.** Finding 6
+  (`dialogue_percentage` > 100%) is closed: the `dialogue_ratio` denominator fix
+  means an all-dialogue stress case now caps at exactly 1.0. Finding 5 is marked
+  partly fixed — `duplicate_count` and `exact_hash` are both correct now, leaving
+  score-based canonical selection as the remaining item (STO-1248).
+
+
 - **`duplicate_count` was never populated (STO-1248 / `COMMENTS.md` finding 5).**
   Every `ProcessedStory` carried the field's default of 0, so a story with two
   duplicates reported 0 and the catalogue claimed no duplication at all.
