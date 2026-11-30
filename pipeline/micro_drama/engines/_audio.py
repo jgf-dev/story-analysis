@@ -6,6 +6,7 @@ normalisation to 44.1 kHz stereo 16-bit PCM and the duration probe happen once.
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 SAMPLE_RATE = 44100
@@ -44,12 +45,8 @@ def normalize_wav(
     return output_path
 
 
-def _gain_filter(source_path: str, target_peak_dbfs: float) -> str | None:
-    """An ffmpeg volume filter that brings the peak to ``target_peak_dbfs``.
-
-    Returns None when the peak is already at or below target, so quiet audio is
-    never amplified into its own noise floor.
-    """
+def measure_peak_dbfs(source_path: str) -> float | None:
+    """Peak level of an audio file in dBFS, or None if it cannot be measured."""
     result = subprocess.run(
         [
             "ffmpeg", "-hide_banner", "-i", source_path,
@@ -59,17 +56,60 @@ def _gain_filter(source_path: str, target_peak_dbfs: float) -> str | None:
         stderr=subprocess.PIPE,
         text=True,
     )
-    peak = None
     for line in result.stderr.splitlines():
         if "max_volume:" in line:
             try:
-                peak = float(line.split("max_volume:")[1].split("dB")[0].strip())
+                return float(line.split("max_volume:")[1].split("dB")[0].strip())
             except (IndexError, ValueError):
-                peak = None
-            break
+                return None
+    return None
+
+
+def _gain_filter(source_path: str, target_peak_dbfs: float) -> str | None:
+    """An ffmpeg volume filter that brings the peak to ``target_peak_dbfs``.
+
+    Returns None when the peak is already at or below target, so quiet audio is
+    never amplified into its own noise floor.
+    """
+    peak = measure_peak_dbfs(source_path)
     if peak is None or peak <= target_peak_dbfs:
         return None
     return f"volume={target_peak_dbfs - peak:.2f}dB"
+
+
+def normalise_in_place(
+    path: str,
+    *,
+    target_peak_dbfs: float = -3.0,
+) -> str:
+    """Peak-normalise a finished file to ``target_peak_dbfs``, both directions.
+
+    Unlike the per-clip ``_gain_filter``, which only attenuates, this also
+    amplifies: a final mix assembled from quiet clips should be brought *up* to a
+    consistent delivery level, not left near silence. A silent file (peak at the
+    noise floor) is left alone.
+    """
+    peak = measure_peak_dbfs(path)
+    if peak is None or peak <= -70.0:
+        return path  # unmeasurable or effectively silent; nothing to normalise
+    gain = target_peak_dbfs - peak
+    if abs(gain) < 0.1:
+        return path
+
+    temp = f"{path}.norm.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", path,
+            "-af", f"volume={gain:.2f}dB",
+            "-c:a", "pcm_s16le", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS),
+            temp,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    os.replace(temp, path)
+    return path
 
 
 def duration_seconds(audio_path: str) -> float:

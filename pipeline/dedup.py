@@ -99,6 +99,7 @@ class StoryDeduplicator:
         self._exact_hash_map: Dict[str, str] = {}  # hash -> canonical_id
         self._cluster_signatures: Dict[str, Tuple[List[int], Set[str]]] = {}
         self._clusters: Dict[str, List[str]] = {}  # canonical_id -> [member_ids]
+        self._cluster_of: Dict[str, str] = {}  # member_id -> canonical_id
 
     def process_story(self, story_id: str, text: str) -> DedupDecision:
         """Evaluate one story for deduplication.
@@ -114,6 +115,7 @@ class StoryDeduplicator:
         if exact_h in self._exact_hash_map:
             canonical_id = self._exact_hash_map[exact_h]
             self._clusters.setdefault(canonical_id, []).append(story_id)
+            self._cluster_of[story_id] = canonical_id
             return DedupDecision(False, canonical_id, 1.0, exact_h)
 
         # 2. Near-duplicate check using MinHash + Jaccard verification
@@ -127,13 +129,28 @@ class StoryDeduplicator:
                 exact_sim = jaccard_similarity(shingles, can_shingles)
                 if exact_sim >= self.near_dup_threshold:
                     self._clusters.setdefault(canonical_id, []).append(story_id)
+                    self._cluster_of[story_id] = canonical_id
                     return DedupDecision(False, canonical_id, exact_sim, exact_h)
 
         # 3. New unique cluster canonical
         self._exact_hash_map[exact_h] = story_id
         self._cluster_signatures[story_id] = (sig, shingles)
         self._clusters[story_id] = [story_id]
+        self._cluster_of[story_id] = story_id
         return DedupDecision(True, story_id, 0.0, exact_h)
+
+    def duplicate_count(self, story_id: str) -> int:
+        """How many *other* stories share this story's cluster.
+
+        Zero for a story that is its own cluster, and zero for an id never seen.
+        Because a cluster grows as later duplicates arrive, this is only final
+        after the batch has been processed — hence querying it rather than
+        returning it from ``process_story``.
+        """
+        canonical_id = self._cluster_of.get(story_id)
+        if canonical_id is None:
+            return 0
+        return len(self._clusters.get(canonical_id, ())) - 1
 
     @staticmethod
     def extract_series_metadata(title: str) -> Dict[str, Any]:

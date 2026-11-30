@@ -11,6 +11,7 @@ no network. One test (guarded) does a real ffmpeg render when the tools exist.
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 
@@ -37,8 +38,9 @@ class StubEngine:
 
     name = "stub"
 
-    def __init__(self, seconds: float = 0.4):
+    def __init__(self, seconds: float = 0.4, amplitude: int = 8000):
         self.seconds = seconds
+        self.amplitude = amplitude
         self.calls: list[tuple[str, str]] = []
 
     def available(self) -> bool:
@@ -52,13 +54,38 @@ class StubEngine:
 
     async def synthesize(self, text: str, role: str, output_path: str) -> float:
         self.calls.append((text, role))
+        # A sine tone at a controlled level. ffmpeg's `sine` generator has its
+        # own output level, so measure it and apply the gain that lands the peak
+        # at the requested amplitude — otherwise the test's notion of "quiet" is
+        # wrong and the assertion tests nothing.
+        import math
+        import re
+
+        base = output_path + ".base.wav"
         subprocess.run(
             [
-                "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-                "-t", str(self.seconds), "-c:a", "pcm_s16le", output_path,
+                "ffmpeg", "-y", "-f", "lavfi",
+                "-i", f"sine=frequency=220:sample_rate=44100:duration={self.seconds}",
+                "-ac", "2", "-c:a", "pcm_s16le", base,
             ],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
+        detected = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-i", base, "-af", "volumedetect", "-f", "null", "-"],
+            capture_output=True, text=True,
+        ).stderr
+        match = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?) dB", detected)
+        base_db = float(match.group(1)) if match else -21.0
+        target_db = 20 * math.log10(max(self.amplitude, 1) / 32768)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", base,
+                "-af", f"volume={target_db - base_db:.2f}dB",
+                "-ac", "2", "-c:a", "pcm_s16le", output_path,
+            ],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        os.remove(base)
         return self.seconds
 
 
@@ -292,3 +319,45 @@ def test_gemini_video_requires_key(monkeypatch):
             script=script, audio_path="a.wav", duration_sec=1.0,
             dialogue_duration_sec=1.0, subtitle_path=None, output_path="/tmp/x.mp4",
         )
+
+
+# ---------------------------------------------------------------------------
+# Final mix is loudness-normalised, so deliveries are level-consistent
+# ---------------------------------------------------------------------------
+
+
+def _peak_dbfs(path: str) -> float:
+    """Peak level of a WAV in dBFS, measured with ffprobe/ffmpeg."""
+    import re
+
+    out = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", path, "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True,
+    ).stderr
+    match = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?) dB", out)
+    assert match, out[-400:]
+    return float(match.group(1))
+
+
+@pytest.mark.skipif(not FFMPEG, reason="ffmpeg/ffprobe not installed")
+def test_compose_normalises_the_final_mix(tmp_path):
+    """Per-clip normalisation is not enough: a quiet clip must not leave the mix low."""
+    # A very quiet stub: -30 dBFS-ish before normalisation.
+    engine = StubEngine(seconds=0.4, amplitude=100)
+    composer = AudioComposer(engine=engine, work_dir=str(tmp_path))
+
+    audio = asyncio.run(composer.compose(_script(2), output_filename="book.wav"))
+
+    peak = _peak_dbfs(audio.full_audio_path)
+    # Mix target is about -3 dBFS; accept a couple of dB either side.
+    assert -8.0 <= peak <= 0.0, peak
+
+
+@pytest.mark.skipif(not FFMPEG, reason="ffmpeg/ffprobe not installed")
+def test_compose_dialogue_mix_is_level_consistent_too(tmp_path):
+    engine = StubEngine(seconds=0.4, amplitude=100)
+    composer = AudioComposer(engine=engine, work_dir=str(tmp_path))
+
+    audio = asyncio.run(composer.compose_dialogue(_script(2), output_filename="drama.wav"))
+    peak = _peak_dbfs(audio.full_audio_path)
+    assert -10.0 <= peak <= 0.0, peak

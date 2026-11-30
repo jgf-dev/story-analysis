@@ -289,3 +289,45 @@ def test_deduplicator_maps_are_private():
     for name in ("exact_hash_map", "cluster_signatures", "clusters"):
         assert not hasattr(dedup, name)
 
+
+
+# ---------------------------------------------------------------------------
+# duplicate_count is populated from the dedup cluster (STO-1248 / finding 5)
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_count_is_the_cluster_size_minus_one():
+    dedup = StoryDeduplicator()
+    text = "The mountain air had turned bitter by four in the afternoon."
+
+    a = dedup.process_story("a", text)
+    assert dedup.duplicate_count("a") == 0
+    dedup.process_story("b", text)
+    dedup.process_story("c", text)
+    # a, b and c are one cluster: canonical a has two duplicates.
+    assert dedup.duplicate_count("a") == 2
+    assert dedup.duplicate_count("b") == 2
+    assert a.is_canonical is True
+
+
+def test_duplicate_count_is_zero_for_an_unknown_story():
+    assert StoryDeduplicator().duplicate_count("never-seen") == 0
+
+
+def test_orchestrator_populates_duplicate_count_after_a_batch():
+    same = "A perfectly ordinary sentence about the weather and the sea."
+    stories = [
+        RawStory(id="1", title="A", text=same),
+        RawStory(id="2", title="B", text=same),
+        RawStory(id="3", title="C", text=same),
+        RawStory(id="4", title="D", text="A totally different story about mountains."),
+    ]
+
+    processed = PipelineOrchestrator().process_batch(stories)
+    by_id = {s.id: s for s in processed}
+
+    assert by_id["1"].is_canonical is True
+    assert by_id["1"].duplicate_count == 2
+    assert by_id["2"].duplicate_count == 2
+    assert by_id["3"].duplicate_count == 2
+    assert by_id["4"].duplicate_count == 0

@@ -12,6 +12,26 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ### Fixed
 
+- **`duplicate_count` was never populated (STO-1248 / `COMMENTS.md` finding 5).**
+  Every `ProcessedStory` carried the field's default of 0, so a story with two
+  duplicates reported 0 and the catalogue claimed no duplication at all.
+  `StoryDeduplicator.duplicate_count(story_id)` now reports the final cluster size
+  minus one, backed by a `member -> canonical` index (the naive version scanned
+  every cluster, which would have been O(n^2) over 300K stories).
+  `PipelineOrchestrator.process_batch` backfills the field after the batch,
+  because a cluster is still growing while `process_raw_story` runs. Verified on
+  the sample corpus: a canonical and its near-duplicate both report 1.
+
+- **Final audio mixes were not level-consistent.** Per-clip normalisation evens
+  clips against each other, but the concatenate/mix step could still leave the
+  delivered file quiet or hot: a Gemini audiobook peaked at -1.6 dBFS while an
+  edge-tts one sat lower. `AudioComposer` now peak-normalises the finished mix to
+  -3 dBFS in both the audiobook and micro-drama paths
+  (`engines/_audio.py::normalise_in_place`). Unlike per-clip gain, which only
+  attenuates, this also amplifies a quiet assembly up to the delivery level.
+  Both engines now deliver at exactly -3.0 dBFS.
+
+
 - **Corrupt audio could ship silently, and numpy could not import outside
   Flox.** Two separate problems behind an audiobook with artefacts at the end of
   every line that only VLC would play.

@@ -50,6 +50,12 @@ class PipelineOrchestrator:
         for raw in raw_stories:
             story = self.process_raw_story(raw)
             processed.append(story)
+
+        # duplicate_count is the final cluster size minus one, which is only known
+        # once every story in the batch has been deduplicated. Backfill it here
+        # rather than in process_raw_story, where the cluster is still growing.
+        for story in processed:
+            story.duplicate_count = self.deduplicator.duplicate_count(story.id)
         return processed
 
     def generate_audit_report(self, processed_stories: List[ProcessedStory]) -> Dict[str, Any]:

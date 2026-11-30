@@ -163,6 +163,18 @@ class AudioComposer:
         )
         return output_path
 
+    def _normalise_mix(self, path: str, target_peak_dbfs: float = -3.0) -> str:
+        """Bring the finished mix to a consistent peak level, in place.
+
+        Per-clip normalisation evens out clips against each other, but the
+        concatenation and the mix step can still leave the final file quiet or
+        hot (a quiet clip set drags the whole track down). Normalising the mix
+        is what makes delivered audiobooks level-consistent across stories.
+        """
+        from pipeline.micro_drama.engines._audio import normalise_in_place
+
+        return normalise_in_place(path, target_peak_dbfs=target_peak_dbfs)
+
     async def compose(
         self,
         script: _Script,
@@ -174,6 +186,7 @@ class AudioComposer:
         )
         final_path = os.path.join(self.work_dir, output_filename)
         self._concat(clip_files, final_path)
+        self._normalise_mix(final_path)
         validate_clip(final_path)
         return ComposedAudio(
             full_audio_path=final_path,
@@ -198,6 +211,7 @@ class AudioComposer:
         ambient_path = self._ambient(raw_dur, os.path.join(self.work_dir, "ambient_drone.wav"))
         final_path = os.path.join(self.work_dir, output_filename)
         self._mix(raw_path, ambient_path, final_path)
+        self._normalise_mix(final_path)
         validate_clip(final_path)
 
         return ComposedAudio(
