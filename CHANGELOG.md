@@ -12,6 +12,18 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ### Fixed
 
+- **Rows that belonged to no cluster are repaired (STO-1251 / finding 3).**
+  Four rows in the real catalogue carried `is_canonical=0` and `dup_of=NULL`:
+  non-canonical, yet pointing at nothing, so no aggregate could see them. All
+  four turned out to be empty stories sharing `exact_hash = ''`.
+  `insights.corpus_prep._elect_canonicals()` now also repairs orphans: it groups
+  them by `exact_hash` — their real identity — and folds each group into one
+  cluster so score-based election can normalise it. On a copy of the catalogue
+  this repaired all 4 (4 -> 0 orphans) and made the three empty duplicates point
+  at the fourth. The repair commits unconditionally, since it changes rows even
+  when no canonical moves, and it is idempotent.
+
+
 - **Canonical selection is score-based (STO-1248 / finding 5, final part).**
   `docs/INGESTION_SPECIFICATION.md` Stage 4 requires the *highest-scoring* member
   of a duplicate cluster to be elected canonical; the code elected the

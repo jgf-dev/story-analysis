@@ -354,17 +354,35 @@ class FullCorpusIngester:
         canonical changed.
         """
         conn = self.conn
-        # Recover clusters: canonical rows, plus the duplicates pointing at them.
+        # Recover clusters: canonical rows plus the duplicates pointing at them.
         clusters: dict[int, list[int]] = {}
         for sid, dup_of in conn.execute(
-            "SELECT id, dup_of FROM stories WHERE is_canonical=1 OR dup_of IS NOT NULL"
+            "SELECT id, dup_of FROM stories WHERE dup_of IS NOT NULL"
         ):
-            clusters.setdefault(dup_of if dup_of is not None else sid, []).append(sid)
+            clusters.setdefault(dup_of, []).append(sid)
+        for (sid,) in conn.execute("SELECT id FROM stories WHERE is_canonical=1"):
+            clusters.setdefault(sid, []).append(sid)
+
+        # Repair orphans: a row that is neither canonical nor has dup_of belongs
+        # to no cluster, so it is invisible to every aggregate. They arise from
+        # older ingests (the observed cases are empty stories sharing
+        # exact_hash = ""). Group them by exact_hash — their real identity — and
+        # elect one canonical for each group. An empty hash is a real identity
+        # here: every empty story is the same empty story.
+        orphans = conn.execute(
+            "SELECT id, exact_hash FROM stories WHERE is_canonical=0 AND dup_of IS NULL"
+        ).fetchall()
+        by_hash: dict[str, list[int]] = {}
+        for sid, exact_hash in orphans:
+            by_hash.setdefault(exact_hash, []).append(sid)
+        for group in by_hash.values():
+            # One cluster per hash. The first id is a placeholder canonical; the
+            # score-based election below then normalises every member and picks
+            # the winner, which for equal scores is the lowest id (deterministic).
+            clusters[group[0]] = group
 
         moved = 0
         for old_canonical, members in clusters.items():
-            if len(members) < 2:
-                continue
             best = conn.execute(
                 "SELECT id FROM stories WHERE id IN ({}) "
                 "ORDER BY quality_total DESC, id ASC LIMIT 1".format(
@@ -372,18 +390,31 @@ class FullCorpusIngester:
                 ),
                 members,
             ).fetchone()[0]
-            if best == old_canonical:
-                continue
-            conn.execute("UPDATE stories SET is_canonical=0, dup_of=? WHERE id=?", (best, old_canonical))
-            conn.execute("UPDATE stories SET is_canonical=1, dup_of=NULL WHERE id=?", (best,))
-            for member in members:
-                if member not in (old_canonical, best):
-                    conn.execute("UPDATE stories SET dup_of=? WHERE id=?", (best, member))
-            moved += 1
 
+            # Normalise EVERY member, not only when the winner changes: an orphan
+            # folded into a cluster needs its dup_of set even when the leader
+            # already scores highest.
+            for member in members:
+                if member == best:
+                    continue
+                conn.execute(
+                    "UPDATE stories SET is_canonical=0, dup_of=? WHERE id=?",
+                    (best, member),
+                )
+            conn.execute(
+                "UPDATE stories SET is_canonical=1, dup_of=NULL WHERE id=?", (best,)
+            )
+
+            if best != old_canonical:
+                moved += 1
+
+        # Commit unconditionally: orphan repairs change rows even when no
+        # canonical moved.
+        conn.commit()
         if moved:
-            conn.commit()
             print(f"[ingest] elected a higher-scoring canonical in {moved:,} cluster(s)", flush=True)
+        if orphans:
+            print(f"[ingest] repaired {len(orphans):,} row(s) that belonged to no cluster", flush=True)
         return moved
 
     def _fieldnames(self, csv_path: str) -> list[str]:

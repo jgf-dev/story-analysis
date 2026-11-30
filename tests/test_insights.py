@@ -628,3 +628,53 @@ def test_election_reports_count(tmp_path):
     result = FullCorpusIngester(db).ingest(str(csv_path), workers=1)
     assert "canonicals_elected" in result
     assert result["canonicals_elected"] >= 0
+
+
+def _ingest_twice(tmp_path, bodies):
+    """Ingest the given story bodies, returning the catalogue path."""
+    csv_path = tmp_path / "in.csv"
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "path", "orientation", "category", "story_slug", "chapter_num",
+                    "title", "author_name", "author_email", "publication_date", "url",
+                    "char_count", "word_count", "content", "created_at", "date_source"])
+        for i, body in enumerate(bodies, start=1):
+            w.writerow([i, f"p/{i}", "gay", "athletics", f"s{i}", "", f"T{i}", "Unknown",
+                        "", "1995-01-01", "u", len(body), len(body.split()), body,
+                        "1995-01-01", "test"])
+    db = str(tmp_path / "cat.sqlite")
+    FullCorpusIngester(db).ingest(str(csv_path), workers=1)
+    return db
+
+
+def test_orphaned_rows_are_repaired(tmp_path):
+    """A non-canonical row with no dup_of belongs to no cluster: it must be fixed.
+
+    Regression: four empty stories in the real catalogue carried
+    is_canonical=0 and dup_of=NULL, so they were invisible to every aggregate.
+    They share exact_hash '', so they are one cluster, not four.
+    """
+    db = _ingest_twice(tmp_path, ["", "", "", BASE_LONG])
+    conn = sqlite3.connect(db)
+    try:
+        orphans = conn.execute(
+            "SELECT count(*) FROM stories WHERE is_canonical=0 AND dup_of IS NULL"
+        ).fetchone()[0]
+        # The three empty bodies share one hash -> one canonical, two duplicates.
+        empty_canon = conn.execute(
+            "SELECT count(*) FROM stories WHERE is_canonical=1 AND word_count=0"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert orphans == 0
+    assert empty_canon == 1
+
+
+def test_repair_is_idempotent(tmp_path):
+    db = _ingest_twice(tmp_path, ["", "", BASE_LONG])
+    ing = FullCorpusIngester(db)
+    # A second election changes nothing and leaves no orphans behind.
+    assert ing._elect_canonicals() == 0
+    assert ing.conn.execute(
+        "SELECT count(*) FROM stories WHERE is_canonical=0 AND dup_of IS NULL"
+    ).fetchone()[0] == 0
