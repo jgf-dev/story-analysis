@@ -52,9 +52,13 @@ jobs:
       # `.github/requirements-ci.txt` with SHA-256 hashes. Without it, a
       # dependency could change contents or pull in a new transitive package
       # between runs; with it, a changed artifact fails the job instead.
+      # `--only-binary :all:` forbids sdists, whose build step runs setup code
+      # from the archive; every artifact here is a prebuilt wheel, and the lock
+      # file records the hashes those wheels must match.
       - name: Install CPU test dependencies
         run: |
-          uv pip install --system --require-hashes -r .github/ci-requirements/lock.txt
+          uv pip install --system --require-hashes --only-binary :all: \
+            -r .github/ci-requirements/lock.txt
 
       # ffmpeg is invoked by the audio and video modules. Several tests stub the
       # call, but having the binary present keeps a stubbed test from passing

@@ -10,6 +10,22 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ## [Unreleased]
 
+### Security
+
+- **Sonar's "Connection String Injection" findings are dismissed, with
+  evidence.** The earlier note in this file said only that the DB path is a
+  local file, which does not actually address the pattern (a *caller-supplied*
+  path). Verified directly instead: `sqlite3.connect()` defaults to
+  `uri=False`, and with `uri=False` a `file:`-prefixed argument is opened
+  literally — `sqlite3.connect("file:/tmp/x.sqlite?mode=ro")` raises
+  `unable to open database file` rather than honouring `mode=ro`. The only way
+  to get URI interpretation is to pass `uri=True`, which the code does not do
+  in `insights/catalog_db.py`, `scripts/dedup_agreement.py` or anywhere else.
+  An attempted "fix" adding `uri=True` was reverted: it *enables* the injection
+  class rather than closing it. The `random.Random` flags (S2245) stand too:
+  `scripts/dedup_agreement.py` uses it as a reproducible sampling seed for a
+  measurement, not for anything security-relevant.
+
 ### Added
 
 - **CI runs the tests and the linter.** `.github/workflows/ci.yml` runs
