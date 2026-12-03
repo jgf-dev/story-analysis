@@ -10,6 +10,66 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ## [Unreleased]
 
+### Added
+
+- **CI runs the tests and the linter.** `.github/workflows/ci.yml` runs
+  `python -m pytest tests/ -q` and `ruff check .` on every pull request and on
+  pushes to `main`. Previously only CodeQL ran, so a green PR meant "no static
+  alerts", not "the tests pass". The job also asserts that at least 180 tests
+  were collected, so a suite that silently stops collecting fails rather than
+  reporting success.
+
+  It does **not** activate Flox. `flox activate` builds the CUDA package set,
+  which needs a GPU-class runner and is currently broken by an upstream signing
+  key rotation (`Package 'faiss' is not signed by a trusted key`). The suite
+  needs no CUDA: FAISS is exercised through the in-memory index and every
+  model-backed path is faked. `.github/requirements-ci.txt` pins the CPU
+  dependencies instead, verified by running the suite in a clean venv
+  (195 passed, 26 subtests).
+
+- **A ruff baseline the repository is actually clean on.** `.ruff.toml` selects
+  `E4,E7,E9,F` and excludes `types/` (hand-written stubs, where unused imports
+  and forward references are intentional) and `big-query/` (a checked-in
+  notebook ruff cannot parse). `pipeline`, `insights`, `embedding`, `tests` and
+  `scripts` now report zero findings under it. The set is narrow on purpose: a
+  gate that ships red is a gate people learn to ignore.
+
+### Removed
+
+- **Dead local variables and imports that the new lint gate flagged.**
+  `insights/analysis.py` built an unused `category_by_era`, `insights/semantic.py`
+  an unused `vocab_index` and `config` (the latter re-read a file the pickle path
+  replaces), and `insights/ui.py` an unused `state` query. A `sqlite3` import in
+  `insights/semantic.py` moved to module scope — it was imported inside `main()`
+  while the module's own helper used it at top level. Unused imports were dropped
+  from `insights/ner.py`, `insights/ui.py`, `pipeline/embeddings.py`,
+  `pipeline/schemas.py`, `pipeline/tts_prioritizer.py` and `tests/test_pipeline.py`.
+  No behaviour change; every removal was verified by the suite.
+
+- **Stale documentation that pointed at removed tooling.** `docs/ARCHITECTURE.md`
+  told the reader to run `python -m embedding.get_chuncks` to produce
+  `data/chunks/`; that script is archived because the Elasticsearch cluster is
+  gone and the Parquet export is a frozen local snapshot. The same document
+  listed `python scripts/elasticsearch/decompress_reindex.py` and described
+  `ES_URL`/`ES_API_KEY` as live configuration — they were removed from
+  `.flox/env/manifest.toml`. `README.md` and `README.md`'s "Key Improvements"
+  claimed "GPU-accelerated FAISS"; `embedding/vector_index.py` builds a CPU
+  `faiss.IndexFlatIP` and never calls `index_cpu_to_gpu`, so the claim now
+  describes what the code does.
+
+### Changed
+
+- **`story_text` no longer depends on provisional canonical status.**
+  `insights/catalog_db.py` stores the body of every safety-passing Tier 1/2
+  story with `word_count >= 150`, not only the row that happened to be canonical
+  when it was inserted. The ingest streams, so it does not know which member of
+  a duplicate cluster will win; election happens after the batch is written and
+  can promote a row that arrived later. Gating on the provisional canonical
+  therefore stored the body of the *wrong* row. On the current catalogue this
+  covers 141,768 rows instead of 119,402 (+18.7%, roughly +0.2 GB compressed).
+  `is_text_eligible()` and `text_blob()` in `insights/catalog_db.py` are the
+  single definition of the rule, shared by insert and election.
+
 ### Fixed
 
 - **PR #12 review findings.** Six correctness and two security issues raised on
@@ -54,6 +114,22 @@ Entries are grouped by the change types defined in Keep a Changelog:
   `dedup_agreement.py` are false positives — the DB path is a local file and the
   PRNG is a reproducible sampling seed.
 
+
+- **A promoted canonical could still end up with no stored text.**
+  The entry above describing a blob "move" was incomplete: it moved the
+  *demoted leader's* blob, which only helps when that leader had one. A
+  first-seen canonical that was Tier 3 never stored a body, so promoting a
+  Tier 1 duplicate over it moved nothing and left the elected canonical —
+  the one every reader joins to — with no text either. `insights/corpus_prep.py`
+  `_elect_canonicals()` now keeps the winner's own body when it has one, borrows
+  the demoted leader's only as a fallback (which also rescues rows written by an
+  older ingest), and then prunes every blob that does not belong to a canonical
+  row in a single `DELETE ... WHERE id NOT IN (SELECT id FROM stories WHERE
+  is_canonical=1)`, so `story_text` means "the canonical's body" and nothing
+  else. Running that once after the loop, rather than per cluster, also covers
+  clusters whose leader did not change and keeps the cost independent of the
+  number of clusters. Regression tests cover the end-to-end write path and fail
+  without both halves of the fix.
 
 - **Rows that belonged to no cluster are repaired (STO-1251 / finding 3).**
   Four rows in the real catalogue carried `is_canonical=0` and `dup_of=NULL`:

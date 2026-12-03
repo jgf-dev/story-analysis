@@ -108,9 +108,10 @@ The `insights/` directory provides full-corpus capabilities:
 
 The `embedding/` directory contains:
 
-- **FAISS Integration**: GPU-accelerated vector search
-- **Test Data**: Sample embeddings for development and testing
-- **Utilities**: Chunk extraction and vector generation tools
+- **FAISS Integration**: exact cosine-similarity search over chunk vectors
+  (`faiss.IndexFlatIP` on the CPU — no GPU replica in the query path)
+- **Test Data**: `samples/faiss_embedding_chunks_sample.jsonl` for development and testing
+- **Data loading**: streaming readers for the frozen `data/chunks/` Parquet export
 
 ## Setup
 
@@ -118,7 +119,9 @@ The `embedding/` directory contains:
 
 - **Linux (`x86_64-linux`)**, as configured in `.flox/env/manifest.toml`
 - **[Flox](https://flox.dev)** — manages Python 3.14+, `uv`, `bun`, Node.js, and CUDA-enabled packages declaratively via `.flox/env/manifest.toml`
-- **CUDA-capable GPU** (optional; `cuda-detection = true` is enabled in `.flox/env/manifest.toml` for GPU-accelerated FAISS and embeddings)
+- **CUDA-capable GPU** (optional; `cuda-detection = true` is enabled in
+  `.flox/env/manifest.toml`. Training and encoding can use it, but the shipped search index
+  is a CPU `faiss.IndexFlatIP`, so GPU is not required to run a search)
 
 ### Installing Flox
 
@@ -368,7 +371,7 @@ See `CHANGELOG.md` for detailed change history.
 - Three-tier safety verdict system (PASS, FLAGGED_MANUAL_REVIEW, FAIL)
 - Reduced false positives from 43% to <1% (STO-1247)
 - Checkpointed, resumable ingestion with error handling
-- GPU-accelerated vector search with FAISS
+- FAISS cosine-similarity chunk search (CPU `IndexFlatIP`; exact, no index training)
 
 ## Related Projects
 

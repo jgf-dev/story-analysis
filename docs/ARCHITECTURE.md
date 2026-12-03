@@ -71,7 +71,7 @@ graph TB
     end
 
     subgraph embedding["embedding/ — dense chunk search"]
-        EXP[get_chuncks → Parquet]
+        EXP[frozen Parquet export<br/>(archived writer)]
         LOAD[data_loading: stream shards]
         IDX[vector_index: Faiss cosine]
         ENC[text_encoder: Jina v5]
@@ -130,8 +130,7 @@ story-analysis/
 │   └── ui.py                    # Flask UI (dashboard/search/combo/story)
 ├── embedding/                   # Dense chunk search (Faiss + Jina)
 │   ├── export_utils.py          # Atomic staged publish + crash recovery
-│   ├── get_chuncks.py           # ES → data/chunks/*.parquet (1024-d float32)
-│   ├── get_vectors.py           # ES → data/vectors/*.parquet (float16, alt schema)
+│   ├── data_loading.py          # stream data/chunks/*.parquet (1024-d float32)
 │   ├── data_loading.py          # Streaming Parquet/JSONL readers
 │   ├── vector_index.py          # ChunkVectorIndex (IndexFlatIP cosine)
 │   ├── text_encoder.py          # JinaTextEncoder (query/document prompts)
@@ -161,10 +160,10 @@ interchangeable.
 | Corpus LSA clusters | `insights/semantic.py` | sklearn TF-IDF → SVD (192-d) → MiniBatchKMeans | Title + preview of Tier 1/2 | `insights.ui` search/clusters |
 | Dense chunk vectors | `embedding/` | Jina v5 (1024-d) → Faiss `IndexFlatIP` | Chunk-level, from ES export | `python -m embedding.search` |
 
-`embedding/get_chuncks.py` writes `data/chunks/` (schema `id, chunk_index, …,
-embedding float32[1024]`). `embedding/get_vectors.py` writes `data/vectors/` with a
-_different_ schema (`doc_id, record_id, chunk_index, embedding float16[1024]`) and is **not**
-read by `embedding.search`.
+`embedding/data_loading.py` reads `data/chunks/*.parquet` (schema `id, chunk_index, …,
+embedding float32[1024]`). That directory is a frozen local snapshot; the writer that
+produced it (`get_chuncks.py`, Elasticsearch → Parquet) has been archived and can no longer
+run, because the Elasticsearch endpoint is gone. `get_vectors.py` was archived with it.
 
 ### Core Modules
 
@@ -232,10 +231,10 @@ Downstream readers: `analysis.py` (dashboards), `semantic.py` (TF-IDF+SVD+KMeans
 
 #### `embedding/`—dense chunk search
 
-`get_chuncks.py` scans ES in 4 slices via `ProcessPoolExecutor` and writes one Parquet shard
-per slice **into a staging directory**, publishing only after all slices finish
-(`export_utils.publish_directory`). A crashed promotion is recovered on the next run
-(`recover_published_directory`). At query time `data_loading.iter_embedding_batches` streams
+The writer (`get_chuncks.py`) scanned ES in 4 slices via `ProcessPoolExecutor` and wrote one
+Parquet shard per slice **into a staging directory**, publishing only after all slices
+finished (`export_utils.publish_directory`). It is archived: the export in `data/chunks/` is
+frozen, and `export_utils` survives only for the recovery path. At query time `data_loading.iter_embedding_batches` streams
 shards, `vector_index.ChunkVectorIndex` L2-normalises into `faiss.IndexFlatIP`,
 `text_encoder.JinaTextEncoder` encodes queries (Jina v5 `query`/`document` prompts), and
 `search_engine.search_chunks` returns ranked `(story_id, chunk_index, score)` and owns the
@@ -253,11 +252,10 @@ single index/encoder dimension check. The encoder seam is the `TextEncoder` Prot
 | `python -m insights.semantic --db … --out-dir insights_output` | `insights.semantic` | `vectors.npz`, `clusters.json`, **`pipeline.pkl`** |
 | `python -m insights.ner --db …` | `insights.ner` | `entity_mentions` table |
 | `python -m insights.ui --db … --out-dir insights_output` | `insights.ui` | Flask UI on `127.0.0.1:8765` |
-| `python -m embedding.get_chuncks` | `embedding.get_chuncks` | `data/chunks/*.parquet` (needs `ES_URL`, `ES_API_KEY`) |
+| `python -m embedding.search --sample "query"` | `embedding.search` | Ranked chunk hits from the bundled sample (no export needed) |
 | `python -m embedding.search "query"` / `--sample` | `embedding.search` | Ranked chunk hits |
 | `python -m pipeline.micro_drama.pipeline_runner` | `pipeline.micro_drama` | `_micro_drama.mp4`, `.ass`, `.srt`, `_script.json` |
 | `python scripts/measure_safety.py --csv … --limit 5000` | `scripts.measure_safety` | Safety verdict distribution |
-| `python scripts/elasticsearch/decompress_reindex.py` | reindex script | `story_text_plain` ES index |
 
 ### Data Flows
 
@@ -407,8 +405,9 @@ Required environment (`.env`): `ES_URL`, `ES_API_KEY` (exporters); `ES_HOST`, `E
 
 - **`ImportError: libstdc++.so.6`**—see the note above; run inside `flox activate` or set
   `LD_LIBRARY_PATH`.
-- **`no Parquet shards found in data/chunks`**—run `python -m embedding.get_chuncks` first
-  (needs `ES_URL`/`ES_API_KEY`), or use `--sample`.
+- **`no Parquet shards found in data/chunks`**—the export is not checked in; use
+  `python -m embedding.search --sample` for offline verification. The writer that
+  produced the export has been archived, so it cannot be regenerated.
 - **UI search says "Semantic index not built"**—run `python -m insights.semantic` (the
   `main()` entrypoint, which writes `pipeline.pkl`); `run_semantic()` writes vectors but not
   the query pipeline.
@@ -428,8 +427,10 @@ These are accurate as of this document; treat the code as authoritative:
   `127.0.0.1:8765`.
 - `pipeline/micro_drama/` is under-described in the README tree; the seams
   (`tts.py`, `video.py`, `engines/`, `renderers/`) are not listed there.
-- `README.md`/`COMMENTS.md` describe "GPU-accelerated FAISS"; the search index is a CPU
-  `faiss.IndexFlatIP` (no GPU transfer in the query path). See `analysis_outputs/RISKS.md`.
+- `README.md` still describes "GPU-accelerated FAISS". The index is a CPU `faiss.IndexFlatIP`;
+  `embedding/vector_index.py` never calls `index_cpu_to_gpu`, and the search path keeps no GPU
+  replica. GPU packages are present in the Flox environment but the query path does not use
+  them. See `analysis_outputs/RISKS.md`.
 
 **Resolved** (kept for history): `ProcessedStory.exact_hash` used to be the row id because
 `orchestrator.py` looked up the private `exact_hash_map` by `clean_text` against a
@@ -441,7 +442,6 @@ hash-keyed map. `pipeline.dedup.DedupDecision` now carries the digest across the
 The Elasticsearch embedding endpoint is no longer reachable. `data/chunks/part-00..03.parquet`
 are a frozen, local-only, gitignored snapshot (~3.7 GB) and are the only source for
 `python -m embedding.search`; they cannot be regenerated. `embedding/get_chuncks.py`,
-`embedding/get_vectors.py` and `scripts/elasticsearch/decompress_reindex.py` can no longer
-run, and `ES_URL`/`ES_API_KEY` is dead configuration. Those files are archived in a later
-step (see `docs/plans/architecture-deepening/plan.md`, step 4). Use `--sample` or
-`--max-vectors` for offline verification.
+`embedding/get_vectors.py` and `scripts/elasticsearch/decompress_reindex.py` have been
+removed; `ES_URL`/`ES_API_KEY` is dead configuration (and the vars were dropped from
+`.flox/env/manifest.toml`). Use `--sample` or `--max-vectors` for offline verification.
