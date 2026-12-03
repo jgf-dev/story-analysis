@@ -1,8 +1,10 @@
 """SQLite catalogue schema and writer for the insight platform.
 
-One ``stories`` row per source record (canonical or duplicate), plus the
-compressed ``story_text`` blobs kept only for canonical, safety-passing Tier 1/2
-stories, and the ``meta`` key/value table the checkpoint uses.
+One ``stories`` row per source record (canonical or duplicate), plus a
+compressed ``story_text`` blob for every safety-passing Tier 1/2 story long
+enough to synthesize (kept regardless of canonical status, because election
+happens after the batch is written — see ``is_text_eligible``), and the ``meta``
+key/value table the checkpoint uses.
 """
 
 from __future__ import annotations
@@ -131,6 +133,29 @@ def story_row(story: dict[str, Any], is_canonical: bool, dup_of: int | None, sig
     )
 
 
+def is_text_eligible(text: str, safety: str, tier: str, word_count: int) -> bool:
+    """Whether a story's body is worth storing at all.
+
+    Deliberately says nothing about canonical status. `insert_story` does not
+    know which member of a duplicate cluster will win: election happens after
+    the whole batch is written, and the winner can be a row that arrived later
+    or scored higher. Gating on the *provisional* canonical therefore stored
+    text for the wrong row and left the elected canonical with no body at all.
+    Store every eligible row and let the election decide which copy is live.
+    """
+    return (
+        safety == SafetyVerdict.PASS.value
+        and tier in (QualityTier.TIER_1_MASTER.value, QualityTier.TIER_2_SECONDARY.value)
+        and word_count >= 150
+        and bool(text)
+    )
+
+
+def text_blob(text: str) -> bytes:
+    """The one encoding used for `story_text.full_text`."""
+    return zlib.compress(text[:KEEP_FULL_TEXT_MAX_CHARS].encode("utf-8"), level=1)
+
+
 def insert_story(
     conn: sqlite3.Connection,
     story: dict[str, Any],
@@ -141,16 +166,9 @@ def insert_story(
 ) -> None:
     """Write one catalogue row plus, when eligible, its compressed full text."""
     conn.execute(INSERT_SQL, story_row(story, is_canonical, dup_of, sig, norm_hash))
-    keep_full = (
-        is_canonical
-        and story["safety"] == SafetyVerdict.PASS.value
-        and story["quality"]["tier"] in (QualityTier.TIER_1_MASTER.value, QualityTier.TIER_2_SECONDARY.value)
-        and story["metrics"]["word_count"] >= 150
-    )
     text = story["clean_text"]
-    if keep_full and text:
-        blob = zlib.compress(text[:KEEP_FULL_TEXT_MAX_CHARS].encode("utf-8"), level=1)
+    if is_text_eligible(text, story["safety"], story["quality"]["tier"], story["metrics"]["word_count"]):
         conn.execute(
             "INSERT OR REPLACE INTO story_text (id, full_text) VALUES (?,?)",
-            (story["id"], blob),
+            (story["id"], text_blob(text)),
         )

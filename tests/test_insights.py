@@ -772,3 +772,155 @@ def test_dedup_error_does_not_register_a_zero_signature(tmp_path, monkeypatch):
     assert 1 not in dup_targets, dup_targets
     # Row 1 is skipped from the dedup index but still written.
     assert failed_row_canonical in (0, 1)
+
+
+def test_election_leaves_the_canonical_owning_a_body(tmp_path):
+    """After election the canonical must own text, and only the canonical.
+
+    End-to-end through the real write path, because the defect lived in the
+    seam between them: `insert_story` stored a body only for the row that was
+    canonical *at insert time*, and `_elect_canonicals` moved "the old
+    canonical's blob". If the first-seen leader was never text-eligible, that
+    move found nothing and the promoted story ended with no body at all.
+    Regression for both halves: eligibility must ignore provisional canonical
+    status, and election must leave exactly one body, on the winner.
+    """
+    import zlib
+
+    from insights.catalog_db import insert_story, open_db
+
+    db = str(tmp_path / "promote.sqlite")
+    conn = open_db(db)
+    try:
+        strong = {
+            "id": 2, "title": "B", "author": "x", "category": "c", "orientation": "o",
+            "path": "p", "publication_date": "2001-01-01", "url": "u",
+            "raw_word_count": 420, "tts_minutes": 3.0, "clean_text": BASE_LONG,
+            "safety": "PASS", "safety_terms": [],
+            "metrics": {
+                "word_count": 420, "char_count": 2500, "paragraph_count": 20,
+                "avg_sentence_len": 12.0, "dialogue_ratio": 0.4, "ttr": 0.5,
+                "sensory_density": 2.0, "explicit_density": 0.1,
+            },
+            "quality": {
+                "formatting": 10.0, "structural": 18.0, "prose": 12.0,
+                "dialogue": 10.0, "tts": 10.0, "total": 90.0,
+                "tier": "Tier 1: Master Candidate", "penalties": [],
+            },
+            "taxonomy": {
+                "tropes": [], "archetypes": [], "settings": [], "heat": 2,
+                "pov": "third", "pacing": "steady", "duration_tier": "medium",
+            },
+        }
+        weak = {**strong, "id": 1, "title": "A", "clean_text": BASE_LONG,
+                "quality": {**strong["quality"], "total": 10.0,
+                            "tier": "Tier 3: Needs Polishing"}}
+
+        # Weak leader first (canonical at insert), then its better duplicate.
+        insert_story(conn, weak, is_canonical=True, dup_of=None, sig=None, norm_hash="h")
+        insert_story(conn, strong, is_canonical=False, dup_of=1, sig=None, norm_hash="h")
+        conn.commit()
+
+        FullCorpusIngester(db)._elect_canonicals()
+
+        canonical = conn.execute("SELECT id FROM stories WHERE is_canonical=1").fetchone()[0]
+        owners = [r[0] for r in conn.execute("SELECT id FROM story_text ORDER BY id")]
+        blob = conn.execute("SELECT full_text FROM story_text WHERE id=?", (canonical,)).fetchone()
+    finally:
+        conn.close()
+
+    assert canonical == 2
+    assert owners == [2], f"story_text must hold exactly the canonical's body, got {owners}"
+    assert zlib.decompress(blob[0]).startswith(b"alpha0000")
+
+
+def test_insert_story_stores_text_for_a_non_canonical_eligible_row(tmp_path):
+    """Text eligibility must not depend on the provisional canonical flag."""
+    import zlib
+
+    from insights.catalog_db import insert_story, open_db
+
+    story = {
+        "id": 7, "title": "T", "author": "a", "category": "c", "orientation": "o",
+        "path": "p", "publication_date": "2001-01-01", "url": "u",
+        "raw_word_count": 420, "tts_minutes": 3.0, "clean_text": BASE_LONG,
+        "safety": "PASS", "safety_terms": [],
+        "metrics": {
+            "word_count": 420, "char_count": 2500, "paragraph_count": 20,
+            "avg_sentence_len": 12.0, "dialogue_ratio": 0.4, "ttr": 0.5,
+            "sensory_density": 2.0, "explicit_density": 0.1,
+        },
+        "quality": {
+            "formatting": 10.0, "structural": 18.0, "prose": 12.0,
+            "dialogue": 10.0, "tts": 10.0, "total": 70.0,
+            "tier": "Tier 1: Master Candidate", "penalties": [],
+        },
+        "taxonomy": {
+            "tropes": [], "archetypes": [], "settings": [], "heat": 2,
+            "pov": "third", "pacing": "steady", "duration_tier": "medium",
+        },
+    }
+
+    db = str(tmp_path / "insert.sqlite")
+    conn = open_db(db)
+    try:
+        insert_story(conn, story, is_canonical=False, dup_of=1, sig=None, norm_hash="h")
+        row = conn.execute("SELECT full_text FROM story_text WHERE id=7").fetchone()
+    finally:
+        conn.close()
+
+    assert row is not None, "a non-canonical but eligible row must still store its body"
+    assert zlib.decompress(row[0]).startswith(b"alpha0000")
+
+
+def test_election_prunes_the_demoted_rows_body(tmp_path):
+    """`story_text` means "the canonical's body" — not every body ever stored.
+
+    Eligibility no longer depends on canonical status, so every eligible
+    duplicate writes a blob. Without pruning, a cluster accumulates one body per
+    member and readers that join on `story_text` pick up whichever row they
+    happen to hit.
+    """
+    from insights.catalog_db import insert_story, open_db
+
+    def story(sid, total):
+        return {
+            "id": sid, "title": f"T{sid}", "author": "a", "category": "c",
+            "orientation": "o", "path": "p", "publication_date": "2001-01-01",
+            "url": "u", "raw_word_count": 420, "tts_minutes": 3.0,
+            "clean_text": BASE_LONG, "safety": "PASS", "safety_terms": [],
+            "metrics": {
+                "word_count": 420, "char_count": 2500, "paragraph_count": 20,
+                "avg_sentence_len": 12.0, "dialogue_ratio": 0.4, "ttr": 0.5,
+                "sensory_density": 2.0, "explicit_density": 0.1,
+            },
+            "quality": {
+                "formatting": 10.0, "structural": 18.0, "prose": 12.0,
+                "dialogue": 10.0, "tts": 10.0, "total": total,
+                "tier": "Tier 1: Master Candidate", "penalties": [],
+            },
+            "taxonomy": {
+                "tropes": [], "archetypes": [], "settings": [], "heat": 2,
+                "pov": "third", "pacing": "steady", "duration_tier": "medium",
+            },
+        }
+
+    db = str(tmp_path / "prune.sqlite")
+    conn = open_db(db)
+    try:
+        # Both members are eligible, so both own a blob.
+        insert_story(conn, story(1, 40.0), is_canonical=True, dup_of=None, sig=None, norm_hash="h")
+        insert_story(conn, story(2, 90.0), is_canonical=False, dup_of=1, sig=None, norm_hash="h")
+        conn.commit()
+        before = [r[0] for r in conn.execute("SELECT id FROM story_text ORDER BY id")]
+
+        FullCorpusIngester(db)._elect_canonicals()
+
+        canonical = conn.execute("SELECT id FROM stories WHERE is_canonical=1").fetchone()[0]
+        after = [r[0] for r in conn.execute("SELECT id FROM story_text ORDER BY id")]
+    finally:
+        conn.close()
+
+    assert before == [1, 2], "both eligible members should store a body before election"
+    assert canonical == 2
+    assert after == [2], f"the demoted body must be pruned, got {after}"

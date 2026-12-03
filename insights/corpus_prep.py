@@ -405,26 +405,37 @@ class FullCorpusIngester:
                 "UPDATE stories SET is_canonical=1, dup_of=NULL WHERE id=?", (best,)
             )
 
-            # Move the stored full text to the new canonical. `insert_story`
-            # writes `story_text` only for the canonical present at insert time,
-            # so without this the elected canonical has no stored text and the
-            # demoted row keeps the only copy — every reader that joins
-            # canonical rows to story_text would lose the story.
-            has_old = conn.execute(
-                "SELECT 1 FROM story_text WHERE id=?", (old_canonical,)
+            # Move the stored full text to the new canonical. Every eligible row
+            # now has a blob of its own (see `catalog_db.is_text_eligible`), so
+            # the winner normally already owns one; borrow the demoted leader's
+            # only when it does not, which is what rescues rows written by an
+            # older ingest that stored text for the provisional canonical alone.
+            has_best = conn.execute(
+                "SELECT 1 FROM story_text WHERE id=?", (best,)
             ).fetchone()
-            if has_old:
+            if not has_best:
                 row = conn.execute(
                     "SELECT full_text FROM story_text WHERE id=?", (old_canonical,)
                 ).fetchone()
-                conn.execute(
-                    "INSERT OR REPLACE INTO story_text (id, full_text) VALUES (?,?)",
-                    (best, row[0]),
-                )
-                conn.execute("DELETE FROM story_text WHERE id=?", (old_canonical,))
+                if row is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO story_text (id, full_text) VALUES (?,?)",
+                        (best, row[0]),
+                    )
 
             if best != old_canonical:
                 moved += 1
+
+        # Drop every body that does not belong to a canonical row, in one
+        # statement rather than per cluster: `story_text` means "the canonical's
+        # body", and because eligibility no longer depends on canonical status
+        # every duplicate stored one too. Doing this after the loop also covers
+        # clusters whose leader did not change, and keeps the cost independent of
+        # the number of clusters.
+        pruned = conn.execute(
+            "DELETE FROM story_text WHERE id NOT IN "
+            "(SELECT id FROM stories WHERE is_canonical=1)"
+        ).rowcount
 
         # Commit unconditionally: orphan repairs change rows even when no
         # canonical moved.
@@ -433,6 +444,8 @@ class FullCorpusIngester:
             print(f"[ingest] elected a higher-scoring canonical in {moved:,} cluster(s)", flush=True)
         if orphans:
             print(f"[ingest] repaired {len(orphans):,} row(s) that belonged to no cluster", flush=True)
+        if pruned:
+            print(f"[ingest] pruned {pruned:,} non-canonical stored text blob(s)", flush=True)
         return moved
 
     def _fieldnames(self, csv_path: str) -> list[str]:
