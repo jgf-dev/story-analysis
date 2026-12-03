@@ -1,3 +1,6 @@
+---
+description: Implement context‑aware safety filter rules to reduce false positives, quarantine 43% of corpus, and keep underage risk fail‑closed.
+---
 # Implementation Plan: STO-1247 — Safety filter false positives quarantine 43% of the corpus
 
 **Date**: 2026-10-21 | **Spec**: [STO-1247](https://linear.app/jgfdev/issue/STO-1247/safety-filter-false-positives-quarantine-43percent-of-the-corpus) (issue body is the spec; no upstream `spec.md` exists in this repo)

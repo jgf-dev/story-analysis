@@ -1,3 +1,6 @@
+---
+description: All architecture deepening steps implemented; catalog row adapter and dedup seam done, Elasticsearch endpoint removed.
+---
 # Plan: deepened catalog row + dedup seam (all 8 candidates scoped)
 
 **Date**: 2026-11-24

@@ -1,3 +1,6 @@
+---
+description: ADR-0002 keeps two separate MinHash deduplication implementations behind a unified DedupDecision seam for different scale contracts.
+---
 # ADR-0002: Keep the two dedup implementations separate
 
 **Date**: 2026-11-25
