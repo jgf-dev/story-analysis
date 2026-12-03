@@ -16,9 +16,9 @@ Saved artifacts (insights_output/):
 from __future__ import annotations
 
 import json
+import sqlite3
 import os
 import re
-import sqlite3
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -99,7 +99,6 @@ def cluster_report(rows: List[Dict[str, Any]], vectors: np.ndarray,
     """Top terms + exemplars per cluster via nearest original-space direction."""
     feature_names = np.array(vectorizer.get_feature_names_out())
     report = []
-    vocab_index = {t: i for i, t in enumerate(feature_names)}
     for c in sorted(set(labels.tolist())):
         mask = labels == c
         members = np.where(mask)[0]
@@ -179,7 +178,6 @@ class SemanticSearcher:
         data = np.load(os.path.join(self.out_dir, "vectors.npz"))
         self.ids = data["ids"]
         self.vectors = data["vectors"]
-        config = json.load(open(os.path.join(self.out_dir, "vectors_config.json")))
         # Rebuild the exact transform pipeline from a fresh fit is not possible
         # post-hoc; store the fitted pipeline alongside instead.
         import pickle
@@ -218,7 +216,6 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--max-rows", type=int, default=None)
     p.add_argument("--clusters", type=int, default=N_CLUSTERS)
     args = p.parse_args(argv)
-    import sqlite3
     rows = load_scope_rows(args.db)
     if args.max_rows:
         rows = rows[:args.max_rows]

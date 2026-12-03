@@ -19,7 +19,7 @@ import sqlite3
 import zlib
 from typing import Any, Dict, List, Optional
 
-from flask import Flask, Response, abort, redirect, render_template_string, request, url_for
+from flask import Flask, Response, abort, render_template_string, request
 
 from insights import ner as ner_mod
 from insights import tts_audition
@@ -359,7 +359,6 @@ class InsightApp:
         try:
             with self.conn() as c:
                 n = c.execute("SELECT count(*) FROM stories").fetchone()[0]
-                state = c.execute("SELECT value FROM meta WHERE key='ingest_state'").fetchone()
             return f"<div class='panel'><h3>Ingest progress</h3><p>{n:,} rows ingested</p></div>"
         except Exception as e:
             return f"<p class='mut'>{html.escape(str(e))}</p>"

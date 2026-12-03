@@ -168,7 +168,6 @@ def compute_trends(conn: sqlite3.Connection, top_n: int = 8) -> Dict[str, Any]:
         d: [[t, round(100.0 * era_counts[d][t] / max(era_totals[d], 1), 1)] for t in top_tropes]
         for d in sorted(era_counts)
     }
-    category_by_era: Dict[str, List] = {}
     cat_rows = _rows(conn, f"""
         SELECT substr(publication_date, 1, 3) || '0s' AS decade, category, count(*) n
         FROM stories WHERE {scope} AND length(publication_date) >= 4

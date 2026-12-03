@@ -13,10 +13,8 @@ inspiration patterns for new original stories.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
-from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 # --- Lexicons ---------------------------------------------------------------
@@ -148,8 +146,8 @@ def facet_counts(db_path: str, etype: str, filters: Optional[Dict[str, List[str]
             if not labels:
                 continue
             for label in labels:
-                where += (f" AND s.id IN (SELECT story_id FROM entity_mentions m2 "
-                          f"WHERE m2.etype=? AND m2.label=?)")
+                where += (" AND s.id IN (SELECT story_id FROM entity_mentions m2 "
+                          "WHERE m2.etype=? AND m2.label=?)")
                 args.extend([other_type, label])
         rows = conn.execute(
             f"SELECT m.label, count(*) FROM entity_mentions m {SCOPE_JOIN} "

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 import re
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any
 from pipeline.schemas import (
     ProcessedStory,
     TTSMetadata,

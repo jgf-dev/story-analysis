@@ -10,7 +10,6 @@ from pipeline.schemas import (
     RawStory,
     SafetyVerdict,
     QualityTier,
-    HeatLevel,
     AudioDurationTier,
     ProcessedStory,
     SafetyAudit,

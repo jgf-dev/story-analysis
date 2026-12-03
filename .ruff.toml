@@ -1,0 +1,45 @@
+# Ruff configuration.
+#
+# The selected set is deliberately narrow: it is the set the repository is
+# already clean on, so the CI gate in `.github/workflows/ci.yml` is meaningful
+# from its first run instead of reporting a backlog nobody will clear.
+#
+# `types/` mirrors the source tree as hand-written stubs. It is excluded because
+# stub-specific rules (unused imports that exist to express a signature, forward
+# references like `Pattern`/`ndarray`) fire there for reasons that do not apply
+# to runtime code.
+#
+# Widen this set in a follow-up once the existing findings are triaged, rather
+# than shipping a failing gate: a permanently red check teaches people to ignore
+# it.
+
+target-version = "py314"
+line-length = 100
+
+extend-exclude = [
+  ".venv",
+  ".flox",
+  "types",
+  # A checked-in Jupyter notebook with editor metadata ruff cannot parse.
+  "big-query",
+]
+
+[lint]
+select = [
+  "E4",   # import style
+  "E7",   # statement correctness
+  "E9",   # runtime errors (undefined names, IO errors)
+  "F",    # pyflakes: real bugs
+]
+# The repo currently carries ~11 `raise X(...) from e` omissions and a handful
+# of `== None` comparisons. Those are style, not correctness, and are not part
+# of this gate.
+ignore = [
+  "B904",
+]
+
+[lint.per-file-ignores]
+# Tests import the package before numpy so `pipeline.ldfix` can put the Nix
+# store libraries on the loader path; the import is intentionally not top-of-file
+# relative to `sys.path` manipulation.
+"tests/*" = ["E402"]
