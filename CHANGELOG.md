@@ -23,9 +23,14 @@ Entries are grouped by the change types defined in Keep a Changelog:
   which needs a GPU-class runner and is currently broken by an upstream signing
   key rotation (`Package 'faiss' is not signed by a trusted key`). The suite
   needs no CUDA: FAISS is exercised through the in-memory index and every
-  model-backed path is faked. `.github/requirements-ci.txt` pins the CPU
-  dependencies instead, verified by running the suite in a clean venv
-  (195 passed, 26 subtests).
+  model-backed path is faked. `.github/requirements-ci.txt` lists the CPU
+  dependencies, resolved into `.github/ci-requirements/lock.txt` with SHA-256
+  hashes and installed under `uv pip install --require-hashes`, so a changed or
+  substituted artifact fails the job rather than silently installing. Verified
+  by building an empty venv from the lock file and running the workflow's exact
+  steps (198 passed, ruff clean).
+
+  Actions are pinned to full commit SHAs rather than mutable tags.
 
 - **A ruff baseline the repository is actually clean on.** `.ruff.toml` selects
   `E4,E7,E9,F` and excludes `types/` (hand-written stubs, where unused imports
