@@ -405,6 +405,24 @@ class FullCorpusIngester:
                 "UPDATE stories SET is_canonical=1, dup_of=NULL WHERE id=?", (best,)
             )
 
+            # Move the stored full text to the new canonical. `insert_story`
+            # writes `story_text` only for the canonical present at insert time,
+            # so without this the elected canonical has no stored text and the
+            # demoted row keeps the only copy — every reader that joins
+            # canonical rows to story_text would lose the story.
+            has_old = conn.execute(
+                "SELECT 1 FROM story_text WHERE id=?", (old_canonical,)
+            ).fetchone()
+            if has_old:
+                row = conn.execute(
+                    "SELECT full_text FROM story_text WHERE id=?", (old_canonical,)
+                ).fetchone()
+                conn.execute(
+                    "INSERT OR REPLACE INTO story_text (id, full_text) VALUES (?,?)",
+                    (best, row[0]),
+                )
+                conn.execute("DELETE FROM story_text WHERE id=?", (old_canonical,))
+
             if best != old_canonical:
                 moved += 1
 
@@ -445,6 +463,7 @@ class FullCorpusIngester:
                 stats["reprocessed_skips"] += 1
                 continue
 
+            dedup_failed = False
             try:
                 dup_of, sig, norm_hash = self._find_duplicate(story)
             except Exception as exc:
@@ -452,8 +471,13 @@ class FullCorpusIngester:
                 batch_failed += 1
                 self.errors.record("dedup", f"{type(exc).__name__}: {exc}", story_id)
                 dup_of = None
+                # Keep the row but never register this placeholder signature:
+                # an all-zero signature matches every other zero signature at
+                # similarity 1.0, which would falsely deduplicate every later
+                # row that also failed dedup.
                 sig = np.zeros(NUM_PERMUTATIONS, dtype=np.uint32)
                 norm_hash = normalized_hash(_norm_text_for_hash(story["clean_text"]))
+                dedup_failed = True
 
             is_canonical = dup_of is None
             try:
@@ -468,8 +492,10 @@ class FullCorpusIngester:
                 continue
 
             # Register only after the row is committed: a failed write must not
-            # leave a canonical id in the dedup state with no row behind it.
-            if is_canonical:
+            # leave a canonical id in the dedup state with no row behind it. A
+            # row whose dedup failed is also skipped, so its placeholder
+            # signature never enters the index.
+            if is_canonical and not dedup_failed:
                 self._register_canonical(story_id, sig, norm_hash)
 
             self.checkpoint.seen_ids.add(story_id)

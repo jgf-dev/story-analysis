@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -27,6 +28,32 @@ from pipeline.micro_drama.script_adapter import ScriptAdapter
 from pipeline.micro_drama.tts import TTSEngine
 from pipeline.micro_drama.video import VideoRenderer
 from pipeline.micro_drama.video_compositor import DEFAULT_HANDLES
+
+
+def _safe_component(value: object, fallback: str = "story") -> str:
+    """A filesystem-safe single path component.
+
+    ``story_id`` and ``sub_dir`` come from caller-supplied data (CLI args, story
+    dicts), and are joined straight into output paths. Without this a value like
+    ``../../etc/passwd`` would write outside the output directory. Keeps only
+    ``[A-Za-z0-9._-]``, rejects ``.``/``..``, and bounds the length.
+    """
+    text = str(value) if value is not None else ""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", text)
+    # Collapse dot runs so no component is or contains "..":
+    # "a/../../b" -> "a_.._.._b" -> "a_b"; ".." -> "" -> fallback.
+    cleaned = re.sub(r"\.{2,}", "_", cleaned).strip("._-")
+    if not cleaned:
+        return fallback
+    return cleaned[:120]
+
+
+def _safe_relative_path(value: object) -> str:
+    """Sanitise each component of a relative path such as ``batch/id``."""
+    parts = [p for p in str(value or "").replace("\\", "/").split("/") if p]
+    if not parts:
+        return _safe_component(value)
+    return os.path.join(*(_safe_component(p) for p in parts))
 
 
 @dataclass
@@ -160,7 +187,8 @@ class MicroDramaPipeline:
     ) -> ComposedAudio:
         """Synthesize the track. ``audiobook=True`` is clean narration, no ambient."""
         composer = AudioComposer(engine=self.tts_engine, work_dir=work_dir)
-        filename = f"{script.story_id}_{'audiobook' if audiobook else 'dialogue'}.wav"
+        safe_id = _safe_component(script.story_id)
+        filename = f"{safe_id}_{'audiobook' if audiobook else 'dialogue'}.wav"
         if audiobook:
             return await composer.compose(script, output_filename=filename)
         return await composer.compose_dialogue(script, output_filename=filename)
@@ -181,9 +209,10 @@ class MicroDramaPipeline:
         """
         ass_path = srt_path = None
         subtitle_path = None
+        safe_id = _safe_component(script.story_id)
         if subtitles:
-            ass_path = os.path.join(work_dir, f"{script.story_id}_subtitles.ass")
-            srt_path = os.path.join(work_dir, f"{script.story_id}_subtitles.srt")
+            ass_path = os.path.join(work_dir, f"{safe_id}_subtitles.ass")
+            srt_path = os.path.join(work_dir, f"{safe_id}_subtitles.srt")
             self.caption_styler.build_ass_subtitles(audio.cues, ass_path)
             self.caption_styler.build_srt_subtitles(audio.cues, srt_path)
             if self.video_renderer.name == "ffmpeg":
@@ -195,13 +224,15 @@ class MicroDramaPipeline:
             duration_sec=audio.full_duration_sec,
             dialogue_duration_sec=audio.dialogue_duration_sec,
             subtitle_path=subtitle_path,
-            output_path=os.path.join(work_dir, f"{script.story_id}_micro_drama.mp4"),
+            output_path=os.path.join(work_dir, f"{safe_id}_micro_drama.mp4"),
         )
         return video_path, ass_path, srt_path
 
     @staticmethod
     def _write_script(script: MicroDramaScript, work_dir: str) -> str:
-        path = os.path.join(work_dir, f"{script.story_id}_script.json")
+        # Sanitise: script.story_id may come from caller data, and this path is
+        # the one Sonar flagged for traversal.
+        path = os.path.join(work_dir, f"{_safe_component(script.story_id)}_script.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(script.to_dict(), f, indent=2)
         return path
@@ -216,8 +247,10 @@ class MicroDramaPipeline:
         with_video: bool = True,
     ) -> MicroDramaResult:
         """Full micro-drama run. Set ``with_video=False`` for an audiobook only."""
-        story_id = story_data.get("id", "custom_story")
-        work_dir = os.path.join(self.output_dir, sub_dir or str(story_id))
+        story_id = _safe_component(story_data.get("id", "custom_story"))
+        work_dir = os.path.join(
+            self.output_dir, _safe_relative_path(sub_dir) if sub_dir else story_id
+        )
         os.makedirs(work_dir, exist_ok=True)
 
         script = self.adapt(story_data, cast=cast)
@@ -253,8 +286,10 @@ class MicroDramaPipeline:
         cast: Optional[str] = None,
     ) -> AudioResult:
         """The common path: story -> short audiobook. Never touches video code."""
-        story_id = story_data.get("id", "custom_story")
-        work_dir = os.path.join(self.output_dir, sub_dir or str(story_id))
+        story_id = _safe_component(story_data.get("id", "custom_story"))
+        work_dir = os.path.join(
+            self.output_dir, _safe_relative_path(sub_dir) if sub_dir else story_id
+        )
         os.makedirs(work_dir, exist_ok=True)
 
         script = self.adapt(story_data, cast=cast)
@@ -293,7 +328,9 @@ class MicroDramaPipeline:
             results.append(
                 await self.process_story(
                     story,
-                    sub_dir=f"{batch_id}/{story.get('id', 'story')}",
+                    sub_dir=os.path.join(
+                        _safe_component(batch_id), _safe_component(story.get("id", "story"))
+                    ),
                     with_video=with_video,
                 )
             )
@@ -306,7 +343,7 @@ class MicroDramaPipeline:
             "item_count": len(results),
             "items": [r.to_dict() for r in results],
         }
-        manifest_path = os.path.join(self.output_dir, f"{batch_id}_manifest.json")
+        manifest_path = os.path.join(self.output_dir, f"{_safe_component(batch_id)}_manifest.json")
         with open(manifest_path, "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
         return manifest

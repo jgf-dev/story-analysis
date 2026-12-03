@@ -678,3 +678,97 @@ def test_repair_is_idempotent(tmp_path):
     assert ing.conn.execute(
         "SELECT count(*) FROM stories WHERE is_canonical=0 AND dup_of IS NULL"
     ).fetchone()[0] == 0
+
+
+def test_election_moves_story_text_to_new_canonical(tmp_path):
+    """The elected canonical must own the stored full text, not the demoted one.
+
+    Regression (PR finding): `insert_story` writes `story_text` only for the
+    canonical present at insert time, so after re-election the new canonical had
+    no stored text while the demoted row kept the only copy.
+
+    The ingest fixture scores Tier 4, which never stores text, so the rows and
+    blob are seeded directly to exercise the election move in isolation.
+    """
+    import zlib
+
+    from insights.catalog_db import open_db
+
+    db = str(tmp_path / "move.sqlite")
+    conn = open_db(db)
+    try:
+        blob = zlib.compress(BASE_LONG.encode(), 1)
+        # Two rows, one cluster: row 1 is the current (low-scoring) canonical and
+        # owns the text; row 2 scores higher and should take over.
+        conn.execute(
+            "INSERT INTO stories (id, title, author, is_canonical, dup_of, quality_total, word_count, exact_hash) "
+            "VALUES (1,'A','x',1,NULL,10.0,420,'h')"
+        )
+        conn.execute(
+            "INSERT INTO stories (id, title, author, is_canonical, dup_of, quality_total, word_count, exact_hash) "
+            "VALUES (2,'B','x',0,1,90.0,420,'h')"
+        )
+        conn.execute("INSERT INTO story_text (id, full_text) VALUES (1, ?)", (blob,))
+        conn.commit()
+
+        FullCorpusIngester(db)._elect_canonicals()
+
+        canonical = conn.execute(
+            "SELECT id FROM stories WHERE is_canonical=1"
+        ).fetchone()[0]
+        owners = [r[0] for r in conn.execute("SELECT id FROM story_text ORDER BY id")]
+    finally:
+        conn.close()
+
+    assert canonical == 2
+    # Exactly one text row, and it belongs to the new canonical.
+    assert owners == [2]
+
+
+def test_dedup_error_does_not_register_a_zero_signature(tmp_path, monkeypatch):
+    """A failed dedup must not poison later rows with an all-zero signature.
+
+    Regression (PR finding): on a dedup error `_flush_batch` set
+    `sig = np.zeros(...)` and then registered it, so every subsequent neighbour
+    compared equal (similarity 1.0) and was falsely deduplicated.
+    """
+    # Distinct bodies: these rows must NOT dedup against each other, so any
+    # deduplication observed would come from the poisoned zero signature.
+    rows = [(f"S{i}", f"{BASE} variant{i} " + DISTINCT, "athletics", "1995-01-01")
+            for i in range(4)]
+    csv_path = tmp_path / "poison.csv"
+    _write_csv(csv_path, rows)
+    db = str(tmp_path / "poison.sqlite")
+
+    ing = FullCorpusIngester(db)
+    real_find = ing._find_duplicate
+    calls = {"n": 0}
+
+    def flaky(story):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("simulated dedup failure")
+        return real_find(story)
+
+    monkeypatch.setattr(ing, "_find_duplicate", flaky)
+    ing.ingest(str(csv_path), workers=1)
+
+    conn = sqlite3.connect(db)
+    try:
+        # The three rows after the failure clustered among themselves (all share
+        # BASE), so the row they point at must be one of them — never the row
+        # whose dedup failed. Pointing at row 1 would mean the zero signature
+        # was registered and matched everything.
+        dup_targets = {
+            r[0] for r in conn.execute(
+                "SELECT DISTINCT dup_of FROM stories WHERE dup_of IS NOT NULL"
+            )
+        }
+        failed_row_canonical = conn.execute(
+            "SELECT is_canonical FROM stories WHERE id=1"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert 1 not in dup_targets, dup_targets
+    # Row 1 is skipped from the dedup index but still written.
+    assert failed_row_canonical in (0, 1)

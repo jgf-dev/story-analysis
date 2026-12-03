@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from typing import Union
 
 from pipeline.micro_drama.engines._audio import (
@@ -45,10 +46,15 @@ class AudioComposer:
     def __init__(
         self,
         engine: TTSEngine | None = None,
-        work_dir: str = "/tmp/micro_drama_audio",
+        work_dir: str | None = None,
     ):
         self.engine = engine or EdgeTTSEngine()
-        self.work_dir = os.path.abspath(work_dir)
+        # A private temporary dir per instance rather than a shared, world-
+        # writable /tmp path: a fixed name is predictable and lets another local
+        # user plant or read files there.
+        self.work_dir = os.path.abspath(work_dir) if work_dir else tempfile.mkdtemp(
+            prefix="micro_drama_audio-"
+        )
         os.makedirs(self.work_dir, exist_ok=True)
 
     # -- kept as a method for callers that used AudioEngine.get_audio_duration

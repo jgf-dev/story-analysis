@@ -103,9 +103,22 @@ class TTSMetadata:
 
 
 @dataclass(frozen=True)
+class StoryMetrics:
+    word_count: int
+    char_count: int
+    sentence_count: int
+    paragraph_count: int
+    avg_sentence_len: float
+    dialogue_ratio: float
+    sensory_density: float
+    explicit_density: float
+    ttr: float
+    estimated_audio_min: float
+
+
 class StoryAnalysis:
     clean_text: str
-    metrics: Dict[str, Any]
+    metrics: StoryMetrics
     safety: SafetyAudit
     quality: QualityBreakdown
     taxonomy: StoryTaxonomy

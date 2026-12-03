@@ -187,6 +187,17 @@ class StoryDeduplicator:
             del self._clusters[old_canonical]
             for member in members:
                 self._cluster_of[member] = best
+
+            # Every lookup keyed by canonical id must follow the move, or a later
+            # batch dedups against the demoted leader: `_exact_hash_map` would
+            # return it for an exact copy, and `_cluster_signatures` would make
+            # near-duplicates cluster under an id that is no longer canonical.
+            for norm_hash, canonical_id in list(self._exact_hash_map.items()):
+                if canonical_id == old_canonical:
+                    self._exact_hash_map[norm_hash] = best
+            if old_canonical in self._cluster_signatures:
+                self._cluster_signatures[best] = self._cluster_signatures.pop(old_canonical)
+
             moved[old_canonical] = best
         return moved
 

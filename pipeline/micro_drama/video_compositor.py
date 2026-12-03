@@ -6,6 +6,7 @@ channel branding, kinetic ASS subtitles, and high-converting funnel outro cards.
 
 import os
 import subprocess
+import tempfile
 from typing import Dict, Optional
 from PIL import Image, ImageDraw, ImageFont
 
@@ -30,8 +31,10 @@ class VideoCompositor:
     TikTok, Instagram Reels, YouTube Shorts, X, and Bluesky.
     """
 
-    def __init__(self, work_dir: str = "/tmp/micro_drama_video"):
-        self.work_dir = os.path.abspath(work_dir)
+    def __init__(self, work_dir: str | None = None):
+        self.work_dir = os.path.abspath(work_dir) if work_dir else tempfile.mkdtemp(
+            prefix="micro_drama_video-"
+        )
         os.makedirs(self.work_dir, exist_ok=True)
         self.width = 1080
         self.height = 1920

@@ -12,6 +12,49 @@ Entries are grouped by the change types defined in Keep a Changelog:
 
 ### Fixed
 
+- **PR #12 review findings.** Six correctness and two security issues raised on
+  the pull request, all verified against the code before fixing:
+
+  1. **`elect_canonicals` left canonical-keyed maps stale.**
+     `pipeline/dedup.py` re-keyed `_clusters` but not `_exact_hash_map` or
+     `_cluster_signatures`, so a duplicate arriving in a *later* batch resolved
+     to the demoted leader and could form a phantom cluster. Both maps now follow
+     the move; covered by two regression tests.
+  2. **Election left the stored full text on the demoted row.**
+     `insert_story` writes `story_text` only for the canonical present at insert
+     time, so after re-election the new canonical had no stored text and readers
+     joining canonical rows to `story_text` lost the story.
+     `_elect_canonicals` now moves the blob.
+  3. **A failed dedup poisoned later rows.** `_flush_batch` registered an
+     all-zero signature on the error path; every subsequent failure matched it at
+     similarity 1.0 and was falsely deduplicated. The row is still written, but
+     its placeholder signature is no longer registered.
+  4. **Gemini videos were returned silent.** The renderer downloaded and returned
+     Gemini's MP4 without pairing the audio the pipeline had just produced.
+     `_mux_audio` now combines them (`ffmpeg -map 0:v -map 1:a -shortest`).
+  5. **`StoryAnalysis.metrics` stub was stale** — still `Dict[str, Any]`, and
+     `StoryMetrics` was missing from `types/pipeline/schemas.pyi`.
+  6. **Path traversal in `_write_script` (Sonar S8707).** `story_id` came from
+     caller data and was joined straight into output paths, so
+     `--story-id ../../etc/evil` wrote outside the output directory.
+     `_safe_component` / `_safe_relative_path` now sanitise every component, and
+     all filename construction uses them.
+  7. **World-writable work directories (Sonar S5443).** `AudioComposer`,
+     `VideoCompositor` and `FfmpegRenderer` defaulted to fixed `/tmp` paths, which
+     are predictable and writable by any local user. They now use
+     `tempfile.mkdtemp` unless a directory is supplied.
+
+  Also fixed while verifying: `render_video` referenced `safe_id` without
+  defining it, which `ruff` caught but the test suite did not, because no test
+  exercised the video path. The video path now renders and is probed for an
+  audio track.
+
+  Not fixed, and deliberately: the Sonar "Connection String Injection" findings
+  on `sqlite3.connect(db_path)` and the `random.Random` flags in
+  `dedup_agreement.py` are false positives — the DB path is a local file and the
+  PRNG is a reproducible sampling seed.
+
+
 - **Rows that belonged to no cluster are repaired (STO-1251 / finding 3).**
   Four rows in the real catalogue carried `is_canonical=0` and `dup_of=NULL`:
   non-canonical, yet pointing at nothing, so no aggregate could see them. All

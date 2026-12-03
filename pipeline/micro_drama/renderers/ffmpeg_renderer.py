@@ -21,9 +21,11 @@ class FfmpegRenderer:
 
     def __init__(
         self,
-        work_dir: str = "/tmp/micro_drama_video",
+        work_dir: str | None = None,
         handles: Optional[Dict[str, str]] = None,
     ):
+        # Resolve lazily: the compositor creates a private temp dir when this is
+        # None, so no shared world-writable path is used.
         self.work_dir = work_dir
         self.handles = handles
 
@@ -50,7 +52,8 @@ class FfmpegRenderer:
     ) -> str:
         if subtitle_path is None:
             raise ValueError("the ffmpeg renderer burns in subtitles; subtitle_path is required")
-        os.makedirs(self.work_dir, exist_ok=True)
+        if self.work_dir:
+            os.makedirs(self.work_dir, exist_ok=True)
         compositor = VideoCompositor(work_dir=self.work_dir)
         compositor.compose_video(
             script=script,

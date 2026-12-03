@@ -291,6 +291,12 @@ def test_gemini_video_polls_until_done_and_downloads():
         _sleep=sleeps.append,
         _download=lambda uri, out: downloaded.append((uri, out)) or out,
     )
+    # ffmpeg is not involved in this test; stub the mux and assert it was called
+    # with the pipeline audio.
+    muxed = []
+    renderer._mux_audio = (
+        lambda video, audio, out: muxed.append((video, audio, out)) or out
+    )
     script = MicroDramaScript(
         story_id="1", title="T", trope="X", hook_headline="H", hook_first_line="F",
         dialogue=[], cliffhanger_line="C",
@@ -300,7 +306,10 @@ def test_gemini_video_polls_until_done_and_downloads():
         dialogue_duration_sec=25.0, subtitle_path=None, output_path="/tmp/v.mp4",
     )
     assert out == "/tmp/v.mp4"
-    assert downloaded == [("https://x/v.mp4", "/tmp/v.mp4")]
+    # The silent download is a staging file; the mux writes the final path.
+    assert downloaded == [("https://x/v.mp4", "/tmp/v.mp4.silent.mp4")]
+    # The pipeline audio was muxed in, not dropped.
+    assert muxed == [("/tmp/v.mp4.silent.mp4", "a.wav", "/tmp/v.mp4")]
     assert len(sleeps) == 1  # slept once between the two polls
 
 
@@ -361,3 +370,60 @@ def test_compose_dialogue_mix_is_level_consistent_too(tmp_path):
     audio = asyncio.run(composer.compose_dialogue(_script(2), output_filename="drama.wav"))
     peak = _peak_dbfs(audio.full_audio_path)
     assert -10.0 <= peak <= 0.0, peak
+
+
+@pytest.mark.skipif(not FFMPEG, reason="ffmpeg not installed")
+def test_gemini_renderer_muxes_the_pipeline_audio(tmp_path):
+    """A Gemini render must not be returned silent.
+
+    Regression (PR finding): the renderer downloaded and returned the MP4
+    without pairing the audio the pipeline had just produced, so Gemini-backed
+    videos had no sound.
+    """
+    # A tiny silent video and a tone, both real files.
+    video = tmp_path / "pic.mp4"
+    audio = tmp_path / "aud.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video)],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+         "-c:a", "pcm_s16le", str(audio)],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+    out = tmp_path / "muxed.mp4"
+    GeminiVideoRenderer._mux_audio(str(video), str(audio), str(out))
+
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+         "-of", "csv=p=0", str(out)],
+        capture_output=True, text=True,
+    ).stdout
+    assert "video" in probe and "audio" in probe, probe
+
+
+@pytest.mark.parametrize("bad", ["../../etc/evil", "/etc/passwd", "..", "a/../../b", "", None])
+def test_story_id_cannot_escape_the_output_directory(bad):
+    """A traversal-shaped story id must not write outside output_dir.
+
+    Regression (Sonar S8707): story_id came from caller data and was joined
+    straight into the output path.
+    """
+    from pipeline.micro_drama.pipeline_runner import _safe_component
+
+    composed = _safe_component(bad)
+    assert composed                      # never empty
+    assert "/" not in composed           # a single component
+    assert ".." not in composed          # cannot walk up
+    assert not composed.startswith(".")
+
+
+def test_safe_relative_path_keeps_components_inside(tmp_path):
+    from pipeline.micro_drama.pipeline_runner import _safe_relative_path
+
+    out = _safe_relative_path("../../etc/passwd")
+    assert ".." not in out.split(os.sep)
+    assert not out.startswith(os.sep)

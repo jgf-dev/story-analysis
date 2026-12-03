@@ -128,6 +128,37 @@ class GeminiVideoRenderer:
             out.write(response.read())
         return output_path
 
+    @staticmethod
+    def _mux_audio(video_path: str, audio_path: str, output_path: str) -> str:
+        """Pair the pipeline's audio with the Gemini picture.
+
+        Gemini returns a silent MP4: it generates footage from a prompt, not the
+        narration. Without this the delivered video has no audio at all. The
+        clip is trimmed to the shorter of the two so a mismatch cannot leave a
+        silent tail.
+        """
+        import subprocess
+
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", video_path,
+                "-i", audio_path,
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-shortest",
+                "-movflags", "+faststart",
+                output_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        return output_path
+
     def render(
         self,
         *,
@@ -158,7 +189,16 @@ class GeminiVideoRenderer:
                     raise RuntimeError(
                         "Gemini returned a gs:// URI; download it with gcloud or a signed URL"
                     )
-                return self._download(uri, output_path)
+                # Download the silent picture, then pair it with the audio the
+                # pipeline already produced. Returning the raw download would
+                # hand back a video with no sound.
+                silent_path = output_path + ".silent.mp4"
+                self._download(uri, silent_path)
+                try:
+                    return self._mux_audio(silent_path, audio_path, output_path)
+                finally:
+                    if os.path.exists(silent_path):
+                        os.remove(silent_path)
             self._sleep(self.poll_seconds)
 
         raise TimeoutError(f"Gemini video operation {op_name} did not finish in time")

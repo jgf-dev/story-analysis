@@ -437,3 +437,39 @@ def test_orchestrator_elects_by_quality_not_arrival():
     assert by_id["junk"].is_canonical is False
     assert by_id["junk"].cluster_id == "best"
     assert by_id["best"].duplicate_count == 1
+
+
+def test_elect_canonicals_repoints_exact_hash_map():
+    """A later batch must dedup against the *elected* canonical, not the old one.
+
+    Regression (PR finding): election re-keyed `_clusters` but left
+    `_exact_hash_map` pointing at the demoted leader, so an exact duplicate
+    arriving in a later batch was attached to a stale id.
+    """
+    dedup = StoryDeduplicator()
+    text = "The mountain air had turned bitter by four in the afternoon."
+
+    dedup.process_story("low", text, quality_score=10.0)
+    dedup.process_story("high", text, quality_score=90.0)
+    dedup.elect_canonicals()
+
+    # A third exact copy in a later batch must resolve to "high".
+    decision = dedup.process_story("later", text, quality_score=50.0)
+    assert decision.cluster_id == "high"
+    assert dedup.canonical_of("later") == "high"
+
+
+def test_elect_canonicals_repoints_cluster_signatures():
+    """Near-duplicate detection must find the elected canonical, not the old one."""
+    dedup = StoryDeduplicator(near_dup_threshold=0.6)
+    base = "Julian pulled his wool collar tighter as the mountain wind whipped across the porch."
+    near = "Julian pulled his wool collar tighter as the mountain wind whipped across the deck."
+
+    dedup.process_story("low", base, quality_score=10.0)
+    dedup.process_story("near", near, quality_score=90.0)
+    dedup.elect_canonicals()
+
+    # Only "near" remains canonical; its signature must still be searchable.
+    assert dedup.canonical_of("near") == "near"
+    probe = dedup.process_story("probe", near, quality_score=5.0)
+    assert probe.cluster_id == "near"
