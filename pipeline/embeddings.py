@@ -4,9 +4,8 @@ from __future__ import annotations
 import math
 import re
 import json
-from collections import Counter, defaultdict
-from pathlib import Path
-from typing import List, Dict, Tuple, Optional, Any
+from collections import Counter
+from typing import List, Dict, Optional, Any
 
 
 class PurePythonVectorizer:

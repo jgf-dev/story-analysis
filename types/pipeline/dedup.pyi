@@ -1,10 +1,8 @@
-from typing import ClassVar, Literal
-from _typeshed import Incomplete
-
 from __future__ import annotations
-import hashlib
-import re
-from typing import Dict, List, Set, Tuple, Optional
+
+from typing import Any, ClassVar, Literal
+from _typeshed import Incomplete
+from typing import Dict, List, Set
 
 
 def compute_exact_hash(text: str) -> str: ...
@@ -35,15 +33,30 @@ class MinHashSignature:
     def similarity(cls, sig_a: List[int], sig_b: List[int]) -> float: ...
 
 
+class DedupDecision:
+    is_canonical: bool
+    cluster_id: str | None
+    similarity: float
+    exact_hash: str
+
+
 class StoryDeduplicator:
-    cluster_signatures: dict[str, tuple[list[int], set[str]]]
-    clusters: dict[str, list[str]]
-    exact_hash_map: dict[str, str]
+    _cluster_signatures: dict[str, tuple[list[int], set[str]]]
+    _clusters: dict[str, list[str]]
+    _exact_hash_map: dict[str, str]
     near_dup_threshold: float
 
     def __init__(self, near_dup_threshold: float = 0.80) -> Incomplete: ...
 
-    def process_story(self, story_id: str, text: str, quality_score: float = 0.0) -> Tuple[bool, Optional[str], float]: ...
+    def process_story(self, story_id: str, text: str, quality_score: float = 0.0) -> DedupDecision: ...
+
+    def duplicate_count(self, story_id: str) -> int: ...
+
+    def canonical_of(self, story_id: str) -> str | None: ...
+
+    def is_canonical(self, story_id: str) -> bool: ...
+
+    def elect_canonicals(self) -> dict[str, str]: ...
 
     @staticmethod
-    def extract_series_metadata(title: str) -> Dict[str, Any]: ...
+    def extract_series_metadata(title: str) -> dict[str, Any]: ...

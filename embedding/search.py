@@ -1,35 +1,23 @@
-"""Production dense-vector search over the exported story chunk embeddings.
+"""CLI for dense-vector search over the exported story chunk embeddings.
 
-``embedding/get_chuncks.py`` writes one Parquet shard per Elasticsearch slice
-with the schema ``(id, chunk_index, start_offset, end_offset, chunk_text,
-embedding: fixed_size_list<float32>[1024])``. This module is the CLI entrypoint
-and re-export facade for that query path, backed by:
-
-1. :mod:`embedding.data_loading` — stream every shard through
-   :func:`iter_embedding_batches` (a 1M-row export is ~4 GB of vectors, so
-   loading it all at once is not an option) or sample JSONL chunks through
-   :func:`iter_sample_chunks`;
-2. :mod:`embedding.vector_index` — add the L2-normalised vectors to a Faiss
-   inner-product index (:class:`ChunkVectorIndex`), so search scores are cosine
-   similarities;
-3. :mod:`embedding.text_encoder` — encode plaintext queries and sample chunks
-   with ``jinaai/jina-embeddings-v5-text-small`` (:class:`JinaTextEncoder`);
-4. :mod:`embedding.search_engine` — combine index and encoder in
-   :class:`ChunkSearchEngine` to return ranked story/chunk ids.
+The frozen export in ``data/chunks/`` (written once by the now-unreachable
+Elasticsearch exporter) holds one Parquet shard per slice with the schema
+``(id, chunk_index, start_offset, end_offset, chunk_text, embedding:
+fixed_size_list<float32>[1024])``. This module is the CLI entrypoint for that
+query path, backed by :mod:`embedding.data_loading`,
+:mod:`embedding.vector_index`, :mod:`embedding.text_encoder` and
+:func:`embedding.search_engine.search_chunks`.
 
 Run it with::
 
     python -m embedding.search "a first time story at summer camp" --top-k 10
 
-``samples/faiss_embedding_chunks_sample.jsonl`` is a 200-chunk export that has
-chunk text but no vectors. ``--sample`` reads it through
-:func:`iter_sample_chunks` and encodes each chunk with the model's ``document``
-prompt, which matches the ``semantic_text`` field defaults used to build the
-live Elasticsearch index, before searching it the same way.
+``--sample`` reads ``samples/faiss_embedding_chunks_sample.jsonl`` (chunk text,
+no vectors) and encodes it with the model's ``document`` prompt before searching.
 
-The first run downloads the Jina model into the Hugging Face cache. Chunk text
-is deliberately not copied into the index; resolve it from the Parquet shard or
-Elasticsearch using ``(story_id, chunk_index)``.
+The first ``--sample`` run downloads the Jina model into the Hugging Face cache.
+Chunk text is not copied into the index; resolve it from the Parquet shard using
+``(story_id, chunk_index)``.
 """
 
 from __future__ import annotations
@@ -48,44 +36,13 @@ from embedding.data_loading import (
     DEFAULT_ENCODE_BATCH_SIZE,
     DEFAULT_PARQUET_DIR,
     DEFAULT_SAMPLE_PATH,
-    EMBEDDING_DIM,
-    REQUIRED_COLUMNS,
-    SAMPLE_ID_COLUMN,
-    SAMPLE_TEXT_COLUMN,
-    ChunkTextBatch,
-    EmbeddingBatch,
     EmbeddingDataError,
-    _batch_vectors,  # noqa: F401
-    _parquet_shards,  # noqa: F401
-    iter_embedding_batches,
-    iter_sample_chunks,
 )
-from embedding.search_engine import ChunkSearchEngine
+from embedding.search_engine import search_chunks
 from embedding.text_encoder import DEFAULT_MODEL, TASKS, JinaTextEncoder
-from embedding.vector_index import ChunkVectorIndex, SearchHit
+from embedding.vector_index import ChunkVectorIndex
 
-__all__ = [
-    "DEFAULT_BATCH_SIZE",
-    "DEFAULT_ENCODE_BATCH_SIZE",
-    "DEFAULT_MODEL",
-    "DEFAULT_PARQUET_DIR",
-    "DEFAULT_SAMPLE_PATH",
-    "EMBEDDING_DIM",
-    "REQUIRED_COLUMNS",
-    "SAMPLE_ID_COLUMN",
-    "SAMPLE_TEXT_COLUMN",
-    "TASKS",
-    "ChunkSearchEngine",
-    "ChunkTextBatch",
-    "ChunkVectorIndex",
-    "EmbeddingBatch",
-    "EmbeddingDataError",
-    "JinaTextEncoder",
-    "SearchHit",
-    "iter_embedding_batches",
-    "iter_sample_chunks",
-    "main",
-]
+__all__ = ["main"]
 
 
 def _positive_int(value: str) -> int:
@@ -105,7 +62,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--parquet-dir",
         type=Path,
         default=DEFAULT_PARQUET_DIR,
-        help=f"directory of get_chuncks.py shards (default: {DEFAULT_PARQUET_DIR})",
+        help=f"directory of chunk shards (default: {DEFAULT_PARQUET_DIR})",
     )
     source.add_argument(
         "--sample",
@@ -154,27 +111,35 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_engine(args: argparse.Namespace) -> tuple[ChunkSearchEngine, Path]:
+def _load(args: argparse.Namespace) -> tuple[ChunkVectorIndex, JinaTextEncoder, Path]:
+    """Build the index and encoder for one CLI invocation."""
     if args.sample:
-        engine = ChunkSearchEngine.from_sample(
-            batch_size=args.encode_batch_size,
-            max_vectors=args.max_vectors,
-            model_name=args.model,
+        encoder = JinaTextEncoder(
+            args.model,
             device=args.device,
             task=args.task,
+            encode_batch_size=args.encode_batch_size,
             max_length=args.max_length,
         )
-        return engine, DEFAULT_SAMPLE_PATH
+        index = ChunkVectorIndex.from_sample(
+            batch_size=args.encode_batch_size,
+            max_vectors=args.max_vectors,
+            encoder=encoder,
+        )
+        return index, encoder, DEFAULT_SAMPLE_PATH
 
-    engine = ChunkSearchEngine.from_parquet(
+    index = ChunkVectorIndex.from_parquet(
         args.parquet_dir,
         batch_size=args.batch_size,
         max_vectors=args.max_vectors,
-        model_name=args.model,
+    )
+    encoder = JinaTextEncoder(
+        args.model,
         device=args.device,
         task=args.task,
+        dimension=index.dimension,
     )
-    return engine, args.parquet_dir
+    return index, encoder, args.parquet_dir
 
 
 def _render_results(results: list[dict[str, object]], *, as_json: bool) -> None:
@@ -196,19 +161,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         faiss.omp_set_num_threads(args.threads)
 
     try:
-        engine, source_name = _load_engine(args)
+        index, encoder, source_name = _load(args)
     except (FileNotFoundError, EmbeddingDataError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
     print(
-        f"Indexed {engine.index.size:,} chunk vectors from {source_name}",
+        f"Indexed {index.size:,} chunk vectors from {source_name}",
         file=sys.stderr,
     )
     results = [
         {
             "query": query,
-            "hits": [asdict(hit) for hit in engine.search(query, top_k=args.top_k)],
+            "hits": [asdict(hit) for hit in search_chunks(index, encoder, query, top_k=args.top_k)],
         }
         for query in args.queries
     ]

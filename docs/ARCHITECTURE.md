@@ -33,11 +33,11 @@ artifacts (`data/`, `*.sqlite*`, `*.parquet`) are gitignored.
 | Dense vectors | `faiss-gpu-cuvs` (`IndexFlatIP`), `torch`, `transformers`, `peft` |
 | Classic ML | `scikit-learn` (`TfidfVectorizer`, `TruncatedSVD`, `MiniBatchKMeans`) |
 | Storage | SQLite catalogue (WAL), zlib blobs, Parquet shards, JSON/npz artifacts |
-| External | Elasticsearch (`story_text_plain_v2`), `unstructured-transform-client` |
+| External | Elasticsearch (`story_text_plain_v2`) |
 | Audio/video | `edge-tts`, `ffmpeg`/`ffprobe`, `pillow`, DejaVu fonts |
 | Web | `flask` (local only, `127.0.0.1`) |
 | Env / packaging | **Flox** (`.flox/env/manifest.toml`), `uv` (`uv.lock`), `bun` (stub `package.json`) |
-| Quality | `pytest` (103 tests), `ruff` |
+| Quality | `pytest` (141 tests), `ruff` |
 
 ### High-Level Architecture
 
@@ -71,7 +71,7 @@ graph TB
     end
 
     subgraph embedding["embedding/ — dense chunk search"]
-        EXP[get_chuncks → Parquet]
+        EXP[frozen Parquet export<br/>(archived writer)]
         LOAD[data_loading: stream shards]
         IDX[vector_index: Faiss cosine]
         ENC[text_encoder: Jina v5]
@@ -103,17 +103,26 @@ story-analysis/
 │   ├── tagging.py               # Trope/archetype/setting/POV/heat taxonomy
 │   ├── tts_prioritizer.py       # Candidate ranking, SSML chunking, voice profile
 │   ├── embeddings.py            # Pure-Python TF-IDF vector index (no LLM)
-│   ├── orchestrator.py          # Wires the per-story chain; audit report
+│   ├── catalog_row.py           # Catalog Row adapter: normalize_row + analyze_story
+│   ├── orchestrator.py          # Composes analyze_story + dedup; audit report
 │   ├── cli.py                   # Batch CLI → JSONL/JSON outputs
-│   └── micro_drama/             # Story → social video (README: undocumented)
+│   └── micro_drama/             # Story → audiobook (video optional)
 │       ├── models.py            # MicroDramaScript, DialogueLine, SubtitleCue
-│       ├── script_adapter.py    # 30-45s script + SFW compliance filter
-│       ├── audio_engine.py      # edge-tts multi-voice + procedural drone
+│       ├── script_adapter.py    # Story → script + SFW compliance filter
+│       ├── tts.py               # TTSEngine Protocol + VoiceProfile seam
+│       ├── audio_engine.py      # AudioComposer: pauses, mixing, timeline
+│       ├── video.py             # VideoRenderer Protocol seam
 │       ├── caption_styler.py    # ASS/SRT with mobile safe zones
-│       ├── video_compositor.py  # ffmpeg 9:16 + burn-in subs
-│       └── pipeline_runner.py   # End-to-end + batch manifest
+│       ├── video_compositor.py  # ffmpeg 9:16 + burn-in subs (legacy engine)
+│       ├── engines/             # edge_tts (dev) + gemini (production)
+│       ├── renderers/           # ffmpeg (local) + gemini-omni
+│       └── pipeline_runner.py   # adapt → audio → (video); audiobook default
 ├── insights/                    # Full-corpus platform (JGF-12)
-│   ├── corpus_prep.py           # Streaming CSV → SQLite, MinHash LSH, checkpoint
+│   ├── corpus_prep.py           # Streaming CSV → SQLite loop (composes the four below)
+│   ├── minhash.py               # MinHash signatures + banded LSH dedup
+│   ├── catalog_db.py            # SQLite schema and row writer
+│   ├── checkpoint.py            # Resumable byte-offset checkpoint
+│   ├── error_report.py          # Bounded failure accounting
 │   ├── analysis.py              # Dashboards/trends over the catalogue
 │   ├── semantic.py              # TF-IDF + SVD + KMeans topic clusters
 │   ├── ner.py                   # Deterministic lexicon NER + combo search
@@ -121,19 +130,18 @@ story-analysis/
 │   └── ui.py                    # Flask UI (dashboard/search/combo/story)
 ├── embedding/                   # Dense chunk search (Faiss + Jina)
 │   ├── export_utils.py          # Atomic staged publish + crash recovery
-│   ├── get_chuncks.py           # ES → data/chunks/*.parquet (1024-d float32)
-│   ├── get_vectors.py           # ES → data/vectors/*.parquet (float16, alt schema)
+│   ├── data_loading.py          # stream data/chunks/*.parquet (1024-d float32)
 │   ├── data_loading.py          # Streaming Parquet/JSONL readers
 │   ├── vector_index.py          # ChunkVectorIndex (IndexFlatIP cosine)
 │   ├── text_encoder.py          # JinaTextEncoder (query/document prompts)
-│   ├── search_engine.py         # ChunkSearchEngine (query → hits)
-│   └── search.py                # CLI entrypoint + re-export facade
-├── parse/parse.py               # unstructured Transform API client (not wired in)
+│   ├── search_engine.py         # search_chunks (query → encoder → index)
+│   └── search.py                # CLI entrypoint (main); no re-export facade
 ├── scripts/
 │   ├── ingest.sh                # pipefail wrapper + zero-rows guard
 │   ├── measure_safety.py        # Safety verdict distribution harness
-│   └── elasticsearch/decompress_reindex.py  # base64+zlib → plaintext reindex
-├── tests/                       # 4 modules, 103 tests
+│   ├── dedup_agreement.py       # Baseline: the two MinHash paths compared
+│   └── archived/                # Unreachable ES export scripts + README
+├── tests/                       # 5 modules, 141 tests
 ├── samples/                     # sample_stories.json, 200-chunk JSONL sample
 ├── docs/                        # Specifications + this architecture doc
 ├── analysis_outputs/            # Vector-search review (SUMMARY/RISKS/status)
@@ -152,10 +160,10 @@ interchangeable.
 | Corpus LSA clusters | `insights/semantic.py` | sklearn TF-IDF → SVD (192-d) → MiniBatchKMeans | Title + preview of Tier 1/2 | `insights.ui` search/clusters |
 | Dense chunk vectors | `embedding/` | Jina v5 (1024-d) → Faiss `IndexFlatIP` | Chunk-level, from ES export | `python -m embedding.search` |
 
-`embedding/get_chuncks.py` writes `data/chunks/` (schema `id, chunk_index, …,
-embedding float32[1024]`). `embedding/get_vectors.py` writes `data/vectors/` with a
-_different_ schema (`doc_id, record_id, chunk_index, embedding float16[1024]`) and is **not**
-read by `embedding.search`.
+`embedding/data_loading.py` reads `data/chunks/*.parquet` (schema `id, chunk_index, …,
+embedding float32[1024]`). That directory is a frozen local snapshot; the writer that
+produced it (`get_chuncks.py`, Elasticsearch → Parquet) has been archived and can no longer
+run, because the Elasticsearch endpoint is gone. `get_vectors.py` was archived with it.
 
 ### Core Modules
 
@@ -183,15 +191,30 @@ read by `embedding.search`.
 | `FLAGGED_MANUAL_REVIEW` | abuse, rape, murder, assault, suicide | Quarantined but triageable |
 | `PASS` | none | Eligible for TTS/embeddings/UI |
 
-#### `pipeline/micro_drama/`—social video generator
+#### `pipeline/micro_drama/`—audiobook generator (video optional)
 
-`MicroDramaPipeline.process_story` adapts a story into a 28–35s script
-(`ScriptAdapter`, with an SFW compliance filter + sensory substitutions), synthesises
-multi-voice audio with `edge-tts` plus a procedural FFmpeg drone, builds ASS/SRT captions
-(`CaptionStyler`, 1080×1920 with safe margins), and composites a 9:16 H.264 video
-(`VideoCompositor`). `process_batch` writes a `<batch>_manifest.json` marked
-`ready_for_user_approval`. Requires `ffmpeg`, `ffprobe`, and the DejaVu fonts at
-`/usr/share/fonts/truetype/dejavu/`.
+Three independent stages, so the common path never touches video code:
+
+1. `adapt(story)` — `ScriptAdapter` turns a Story (or a raw dict) into a
+   `MicroDramaScript`: dialogue lines, hook, cliffhanger, CTA, tags, with an SFW
+   compliance filter and sensory substitutions.
+2. `produce_audio(script)` / `produce_audiobook(story)` — `AudioComposer` lays
+   the lines on a timeline with pauses and mixes them. It takes a `TTSEngine`
+   (`tts.py`), so it does not know which engine spoke: `engines/edge_tts_engine.py`
+   (free, local, dev) or `engines/gemini_tts_engine.py` (production). Gemini's
+   adapter is stdlib-only, so the core needs no SDK.
+3. `render_video(script, audio)` — optional. Takes a `VideoRenderer`
+   (`video.py`): `renderers/ffmpeg_renderer.py` composes PIL overlays and burns
+   in ASS captions locally; `renderers/gemini_video_renderer.py` drives Gemini
+   Omni. Non-Python renderers (Revideo, Motion Canvas, Shotstack, Motionflare)
+   consume `MicroDramaScript.to_dict()` rather than implementing the Protocol.
+
+`process_batch` writes a `<batch>_manifest.json` marked `ready_for_user_approval`.
+Video needs `ffmpeg`, `ffprobe` and the DejaVu fonts at
+`/usr/share/fonts/truetype/dejavu/`; audio needs `ffmpeg` only. The Gemini
+adapters need `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) and report
+`available() == False` without one, so callers fall back explicitly. See
+`docs/plans/micro-drama-extraction.md` for what is ready to lift into its own repo.
 
 #### `insights/`—full-corpus platform
 
@@ -208,18 +231,15 @@ Downstream readers: `analysis.py` (dashboards), `semantic.py` (TF-IDF+SVD+KMeans
 
 #### `embedding/`—dense chunk search
 
-`get_chuncks.py` scans ES in 4 slices via `ProcessPoolExecutor` and writes one Parquet shard
-per slice **into a staging directory**, publishing only after all slices finish
-(`export_utils.publish_directory`). A crashed promotion is recovered on the next run
-(`recover_published_directory`). At query time `data_loading.iter_embedding_batches` streams
+The writer (`get_chuncks.py`) scanned ES in 4 slices via `ProcessPoolExecutor` and wrote one
+Parquet shard per slice **into a staging directory**, publishing only after all slices
+finished (`export_utils.publish_directory`). It is archived: the export in `data/chunks/` is
+frozen, and `export_utils` survives only for the recovery path. At query time `data_loading.iter_embedding_batches` streams
 shards, `vector_index.ChunkVectorIndex` L2-normalises into `faiss.IndexFlatIP`,
 `text_encoder.JinaTextEncoder` encodes queries (Jina v5 `query`/`document` prompts), and
-`search_engine.ChunkSearchEngine` returns ranked `(story_id, chunk_index, score)`.
-
-#### `parse/parse.py`—documents
-
-Thin wrapper over `unstructured-transform-client` (parse/extract/poll). **Not wired into the
-pipeline**; tracked as a coverage gap (STO-1250).
+`search_engine.search_chunks` returns ranked `(story_id, chunk_index, score)` and owns the
+single index/encoder dimension check. The encoder seam is the `TextEncoder` Protocol, so
+`vector_index` never imports `text_encoder`.
 
 ### Entry Points
 
@@ -232,11 +252,10 @@ pipeline**; tracked as a coverage gap (STO-1250).
 | `python -m insights.semantic --db … --out-dir insights_output` | `insights.semantic` | `vectors.npz`, `clusters.json`, **`pipeline.pkl`** |
 | `python -m insights.ner --db …` | `insights.ner` | `entity_mentions` table |
 | `python -m insights.ui --db … --out-dir insights_output` | `insights.ui` | Flask UI on `127.0.0.1:8765` |
-| `python -m embedding.get_chuncks` | `embedding.get_chuncks` | `data/chunks/*.parquet` (needs `ES_URL`, `ES_API_KEY`) |
+| `python -m embedding.search --sample "query"` | `embedding.search` | Ranked chunk hits from the bundled sample (no export needed) |
 | `python -m embedding.search "query"` / `--sample` | `embedding.search` | Ranked chunk hits |
 | `python -m pipeline.micro_drama.pipeline_runner` | `pipeline.micro_drama` | `_micro_drama.mp4`, `.ass`, `.srt`, `_script.json` |
 | `python scripts/measure_safety.py --csv … --limit 5000` | `scripts.measure_safety` | Safety verdict distribution |
-| `python scripts/elasticsearch/decompress_reindex.py` | reindex script | `story_text_plain` ES index |
 
 ### Data Flows
 
@@ -355,7 +374,7 @@ the HTML template is inlined in `BASE`.
 ### Testing and Verification
 
 ```bash
-# Run the suite (103 tests)
+# Run the suite (141 tests)
 python -m pytest tests/ -q
 # Lint changed files only
 python -m ruff check <files>
@@ -375,7 +394,7 @@ Test modules: `tests/test_pipeline.py` (profiler/safety precision/quality/dedup/
 
 Runtime (`pyproject.toml`): `dotenv`, `edge-tts`, `elasticsearch`, `faiss-gpu-cuvs`, `flask`,
 `numpy[cuda,gpu]`, `orjson`, `pandas`, `peft`, `pillow`, `pyarrow`, `scikit-learn`, `torch`,
-`transformers`, `unstructured-transform-client`. Dev group: `pylance`, `pyrefly`, `pytest`,
+`transformers`. Dev group: `pylance`, `pyrefly`, `pytest`,
 `ruff`. System packages and the activation hook come from `.flox/env/manifest.toml`
 (`python3`, `uv`, `bun`, `nodejs`, CUDA builds of `faiss`/`numpy`/`transformers`).
 
@@ -386,8 +405,9 @@ Required environment (`.env`): `ES_URL`, `ES_API_KEY` (exporters); `ES_HOST`, `E
 
 - **`ImportError: libstdc++.so.6`**—see the note above; run inside `flox activate` or set
   `LD_LIBRARY_PATH`.
-- **`no Parquet shards found in data/chunks`**—run `python -m embedding.get_chuncks` first
-  (needs `ES_URL`/`ES_API_KEY`), or use `--sample`.
+- **`no Parquet shards found in data/chunks`**—the export is not checked in; use
+  `python -m embedding.search --sample` for offline verification. The writer that
+  produced the export has been archived, so it cannot be regenerated.
 - **UI search says "Semantic index not built"**—run `python -m insights.semantic` (the
   `main()` entrypoint, which writes `pipeline.pkl`); `run_semantic()` writes vectors but not
   the query pipeline.
@@ -405,9 +425,23 @@ These are accurate as of this document; treat the code as authoritative:
 - `README.md` shows `python scripts/measure_safety.py --limit …`; `--csv` is required.
 - `README.md` says the web UI serves on `localhost:5000`; `insights.ui` defaults to
   `127.0.0.1:8765`.
-- `pipeline/micro_drama/` is absent from the README tree.
-- `README.md`/`COMMENTS.md` describe "GPU-accelerated FAISS"; the search index is a CPU
-  `faiss.IndexFlatIP` (no GPU transfer in the query path). See `analysis_outputs/RISKS.md`.
-- `ProcessedStory.exact_hash` is effectively the row id: `orchestrator.py` looks up
-  `exact_hash_map` by `clean_text` (not a hash), so the lookup misses and falls back to
-  `raw.id` (tracked as STO-1248).
+- `pipeline/micro_drama/` is under-described in the README tree; the seams
+  (`tts.py`, `video.py`, `engines/`, `renderers/`) are not listed there.
+- `README.md` still describes "GPU-accelerated FAISS". The index is a CPU `faiss.IndexFlatIP`;
+  `embedding/vector_index.py` never calls `index_cpu_to_gpu`, and the search path keeps no GPU
+  replica. GPU packages are present in the Flox environment but the query path does not use
+  them. See `analysis_outputs/RISKS.md`.
+
+**Resolved** (kept for history): `ProcessedStory.exact_hash` used to be the row id because
+`orchestrator.py` looked up the private `exact_hash_map` by `clean_text` against a
+hash-keyed map. `pipeline.dedup.DedupDecision` now carries the digest across the seam and
+`exact_hash` is the 64-hex normalised SHA-256.
+
+### Frozen embedding export
+
+The Elasticsearch embedding endpoint is no longer reachable. `data/chunks/part-00..03.parquet`
+are a frozen, local-only, gitignored snapshot (~3.7 GB) and are the only source for
+`python -m embedding.search`; they cannot be regenerated. `embedding/get_chuncks.py`,
+`embedding/get_vectors.py` and `scripts/elasticsearch/decompress_reindex.py` have been
+removed; `ES_URL`/`ES_API_KEY` is dead configuration (and the vars were dropped from
+`.flox/env/manifest.toml`). Use `--sample` or `--max-vectors` for offline verification.

@@ -3,7 +3,12 @@ Data models for the micro-drama automated content pipeline.
 """
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any
+from typing import List, Dict, Any
+
+# Seconds of outro appended after the last dialogue line. Owned here so the
+# audio engine and the video compositor cannot disagree about when the outro
+# card starts.
+OUTRO_SECONDS = 4.5
 
 
 @dataclass

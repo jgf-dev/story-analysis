@@ -35,22 +35,17 @@ story-analysis/
 │   └── ui.py              # Internal web UI
 │
 ├── embedding/             # Vector embedding and search
-│   ├── data.py            # Test embedding data
 │   ├── data_loading.py    # Streaming Parquet shard and JSONL sample readers
-│   ├── faiss_demo.py      # FAISS vector search demonstration
-│   ├── get_chuncks.py     # Chunk extraction utilities
-│   ├── get_vectors.py     # Vector generation utilities
-│   ├── search.py          # Production Faiss chunk search CLI and facade
-│   ├── search_engine.py   # End-to-end query -> encoder -> index search engine
+│   ├── export_utils.py    # Atomic staged publish + crash recovery
+│   ├── search.py          # Production Faiss chunk search CLI
+│   ├── search_engine.py   # search_chunks(query -> encoder -> index)
 │   ├── text_encoder.py    # Jina v5 query and document text encoder
 │   └── vector_index.py    # Faiss exact cosine-similarity chunk index
 │
-├── parse/                 # Document parsing
-│   └── parse.py           # Unstructured document parsing client
-│
 ├── scripts/               # Operational scripts
 │   ├── ingest.sh          # Full-corpus ingestion wrapper
-│   └── measure_safety.py  # Safety filter measurement and analysis
+│   ├── measure_safety.py  # Safety filter measurement and analysis
+│   └── archived/          # Unreachable ES export scripts (frozen snapshot)
 │
 ├── tests/                 # Test suite
 │   ├── test_insights.py   # Tests for insights module
@@ -113,9 +108,10 @@ The `insights/` directory provides full-corpus capabilities:
 
 The `embedding/` directory contains:
 
-- **FAISS Integration**: GPU-accelerated vector search
-- **Test Data**: Sample embeddings for development and testing
-- **Utilities**: Chunk extraction and vector generation tools
+- **FAISS Integration**: exact cosine-similarity search over chunk vectors
+  (`faiss.IndexFlatIP` on the CPU — no GPU replica in the query path)
+- **Test Data**: `samples/faiss_embedding_chunks_sample.jsonl` for development and testing
+- **Data loading**: streaming readers for the frozen `data/chunks/` Parquet export
 
 ## Setup
 
@@ -123,7 +119,9 @@ The `embedding/` directory contains:
 
 - **Linux (`x86_64-linux`)**, as configured in `.flox/env/manifest.toml`
 - **[Flox](https://flox.dev)** — manages Python 3.14+, `uv`, `bun`, Node.js, and CUDA-enabled packages declaratively via `.flox/env/manifest.toml`
-- **CUDA-capable GPU** (optional; `cuda-detection = true` is enabled in `.flox/env/manifest.toml` for GPU-accelerated FAISS and embeddings)
+- **CUDA-capable GPU** (optional; `cuda-detection = true` is enabled in
+  `.flox/env/manifest.toml`. Training and encoding can use it, but the shipped search index
+  is a CPU `faiss.IndexFlatIP`, so GPU is not required to run a search)
 
 ### Installing Flox
 
@@ -185,22 +183,37 @@ When you run `flox activate`, `.flox/env/manifest.toml` automatically provisions
 
 ### Environment Configuration
 
-Create a `.env` file with the required API keys:
+Create a `.env` file with the API keys you need. It is gitignored and loaded
+automatically on `import pipeline` (`pipeline/env.py`), so no `export` is needed:
 
 ```bash
 cp .env.example .env
 # Edit .env with your API keys
 ```
 
-Required keys:
+Keys:
 
+- `GEMINI_API_KEY`: Gemini API key. Needed for `--engine gemini` and the Gemini
+  video renderer; the edge-tts engine needs no key. `GOOGLE_API_KEY` is accepted
+  as a fallback.
 - `HYDRA_DB_API_KEY`: Database API key
 - `ES_HOST`: Elasticsearch host URL
 - `ES_KB_HOST`: Elasticsearch Knowledge Base host URL
-- `ES_URL`: Elasticsearch URL used by the embedding exporters
-- `ES_API_KEY`: Elasticsearch API key used by the embedding exporters
+
+> The Elasticsearch cluster that produced `data/chunks/` is **no longer
+> reachable**. That export is a frozen local snapshot (gitignored); the scripts
+> that regenerated it are in `scripts/archived/` and cannot run. `ES_URL` /
+> `ES_API_KEY` are no longer used; verify search offline with `--sample` or
+> `--max-vectors`.
 
 ## Usage
+
+> **Use the project's interpreter, not bare `python`.** `python` on `PATH` is
+> usually system `/usr/bin/python`, which does not have this project's packages
+> (`edge_tts` in particular). Either run `flox activate` first, or call
+> `.venv/bin/python` explicitly. Running the wrong interpreter is silent until a
+> missing module turns up, and a stray interpreter can produce audio that plays
+> in some players but not others.
 
 ### Running the Pipeline
 
@@ -250,7 +263,7 @@ prompt before searching:
 python -m embedding.search --sample --max-length 128 --encode-batch-size 1 \
   "a first time story at summer camp" --top-k 5
 
-# Search the full Parquet export written by embedding/get_chuncks.py
+# Search the frozen local Parquet export in data/chunks/ (read-only snapshot)
 python -m embedding.search "a cabin weekend" --top-k 10
 ```
 
@@ -296,7 +309,6 @@ python -m ruff check pipeline/ insights/
 - **pipeline/**: Core processing logic, designed for per-story operations
 - **insights/**: Full-corpus analysis and platform features
 - **embedding/**: Vector embeddings and similarity search
-- **parse/**: Document parsing utilities
 - **scripts/**: Operational wrappers and utilities
 - **tests/**: Comprehensive test suite
 - **docs/**: Specifications, plans, and documentation
@@ -321,8 +333,6 @@ python -m ruff check pipeline/ insights/
 
 ```
 Raw Stories
-    ↓
-[parse/] Document Parsing
     ↓
 [pipeline/profiler.py] Text Cleaning & Safety Screening
     ↓
@@ -361,7 +371,7 @@ See `CHANGELOG.md` for detailed change history.
 - Three-tier safety verdict system (PASS, FLAGGED_MANUAL_REVIEW, FAIL)
 - Reduced false positives from 43% to <1% (STO-1247)
 - Checkpointed, resumable ingestion with error handling
-- GPU-accelerated vector search with FAISS
+- FAISS cosine-similarity chunk search (CPU `IndexFlatIP`; exact, no index training)
 
 ## Related Projects
 

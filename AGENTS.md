@@ -71,7 +71,6 @@ Before reporting a change as complete:
 | `pipeline/` | Per-story processing: cleaning, safety audit, metrics, quality scoring, taxonomy, dedup, TTS preparation. |
 | `insights/` | Full-corpus platform: streaming ingestion, analysis, semantic search, NER, internal UI. |
 | `embedding/` | Vector embeddings and FAISS-based similarity search. Contains test data, demo scripts, and chunk utilities. |
-| `parse/` | Document parsing via the `unstructured-transform-client` API. |
 | `scripts/` | Operational wrapper scripts. |
 | `tests/` | Test suite (`pytest`). |
 | `docs/` | Specifications and platform documentation. |

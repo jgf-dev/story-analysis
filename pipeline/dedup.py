@@ -3,12 +3,18 @@
 from __future__ import annotations
 import hashlib
 import re
-from typing import Dict, List, Set, Tuple, Optional
+from dataclasses import dataclass
+from typing import Any, Dict, List, Set, Tuple
 
 
 def compute_exact_hash(text: str) -> str:
-    """Compute normalized SHA-256 hash ignoring casing and whitespace variations."""
-    normalized = re.sub(r"\s+", " ", text.lower().strip())
+    """Compute the normalized SHA-256 digest of a story body.
+
+    The single owner of the digest contract: casing and any run of whitespace
+    collapse to a single space before hashing. ``insights.corpus_prep`` calls
+    this so the batch and streaming catalogues produce identical digests.
+    """
+    normalized = " ".join(text.lower().split())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -71,51 +77,129 @@ class MinHashSignature:
         return round(matches / len(sig_a), 4)
 
 
+@dataclass(frozen=True)
+class DedupDecision:
+    """The answer to "is this Story canonical?".
+
+    Carries the exact hash across the seam so callers never need to reach into
+    the deduplicator's private maps to recover it.
+    """
+
+    is_canonical: bool
+    cluster_id: str | None
+    similarity: float
+    exact_hash: str
+
+
 class StoryDeduplicator:
     """Orchestrates exact deduplication and near-duplicate clustering."""
 
     def __init__(self, near_dup_threshold: float = 0.80):
         self.near_dup_threshold = near_dup_threshold
-        self.exact_hash_map: Dict[str, str] = {}  # hash -> canonical_id
-        self.cluster_signatures: Dict[str, Tuple[List[int], Set[str]]] = {}  # canonical_id -> (sig, shingles)
-        self.clusters: Dict[str, List[str]] = {}  # canonical_id -> [member_ids]
+        self._exact_hash_map: Dict[str, str] = {}  # hash -> canonical_id
+        self._cluster_signatures: Dict[str, Tuple[List[int], Set[str]]] = {}
+        self._clusters: Dict[str, List[str]] = {}  # canonical_id -> [member_ids]
+        self._cluster_of: Dict[str, str] = {}  # member_id -> canonical_id
+        self._scores: Dict[str, float] = {}  # member_id -> quality score
 
-    def process_story(
-        self,
-        story_id: str,
-        text: str,
-        quality_score: float = 0.0
-    ) -> Tuple[bool, Optional[str], float]:
-        """
-        Evaluate story for deduplication.
-        Returns: (is_canonical, cluster_id, similarity_score)
+    def process_story(self, story_id: str, text: str, quality_score: float = 0.0) -> DedupDecision:
+        """Evaluate one story for deduplication.
+
+        The returned decision is provisional: canonical selection is *score
+        based* (INGESTION_SPECIFICATION Stage 4), but a cluster is still growing
+        while the batch runs, so the winner can change when a better copy
+        arrives. Call :meth:`elect_canonicals` once the batch is complete; it
+        re-points each cluster at its highest-scoring member and reports what
+        changed. Until then the first-seen member is canonical, so a single
+        ``process_story`` call is still usable on its own.
         """
         exact_h = compute_exact_hash(text)
+        self._scores[story_id] = quality_score
 
         # 1. Exact duplicate check
-        if exact_h in self.exact_hash_map:
-            canonical_id = self.exact_hash_map[exact_h]
-            self.clusters.setdefault(canonical_id, []).append(story_id)
-            return False, canonical_id, 1.0
+        if exact_h in self._exact_hash_map:
+            canonical_id = self._exact_hash_map[exact_h]
+            self._clusters.setdefault(canonical_id, []).append(story_id)
+            self._cluster_of[story_id] = canonical_id
+            return DedupDecision(False, canonical_id, 1.0, exact_h)
 
         # 2. Near-duplicate check using MinHash + Jaccard verification
         shingles = generate_shingles(text, k=4)
         sig = MinHashSignature.compute(shingles)
 
-        for canonical_id, (can_sig, can_shingles) in self.cluster_signatures.items():
+        for canonical_id, (can_sig, can_shingles) in self._cluster_signatures.items():
             est_sim = MinHashSignature.similarity(sig, can_sig)
             # If MinHash indicates potential match, verify with exact Jaccard
             if est_sim >= (self.near_dup_threshold - 0.10):
                 exact_sim = jaccard_similarity(shingles, can_shingles)
                 if exact_sim >= self.near_dup_threshold:
-                    self.clusters.setdefault(canonical_id, []).append(story_id)
-                    return False, canonical_id, exact_sim
+                    self._clusters.setdefault(canonical_id, []).append(story_id)
+                    self._cluster_of[story_id] = canonical_id
+                    return DedupDecision(False, canonical_id, exact_sim, exact_h)
 
         # 3. New unique cluster canonical
-        self.exact_hash_map[exact_h] = story_id
-        self.cluster_signatures[story_id] = (sig, shingles)
-        self.clusters[story_id] = [story_id]
-        return True, story_id, 0.0
+        self._exact_hash_map[exact_h] = story_id
+        self._cluster_signatures[story_id] = (sig, shingles)
+        self._clusters[story_id] = [story_id]
+        self._cluster_of[story_id] = story_id
+        return DedupDecision(True, story_id, 0.0, exact_h)
+
+    def duplicate_count(self, story_id: str) -> int:
+        """How many *other* stories share this story's cluster.
+
+        Zero for a story that is its own cluster, and zero for an id never seen.
+        Because a cluster grows as later duplicates arrive, this is only final
+        after the batch has been processed — hence querying it rather than
+        returning it from ``process_story``.
+        """
+        canonical_id = self._cluster_of.get(story_id)
+        if canonical_id is None:
+            return 0
+        return len(self._clusters.get(canonical_id, ())) - 1
+
+    def canonical_of(self, story_id: str) -> str | None:
+        """The canonical id of this story's cluster, or None if never seen."""
+        return self._cluster_of.get(story_id)
+
+    def is_canonical(self, story_id: str) -> bool:
+        return self._cluster_of.get(story_id) == story_id
+
+    def elect_canonicals(self) -> Dict[str, str]:
+        """Re-point every cluster at its highest-scoring member.
+
+        INGESTION_SPECIFICATION Stage 4: "Highest score among cluster members is
+        elected ``is_canonical = True``". Run this once the batch is complete;
+        it is a no-op when the first-seen member already scores highest.
+
+        Ties keep the first-seen member, so behaviour is deterministic and
+        unchanged for equal scores.
+
+        Returns a mapping of ``old_canonical_id -> new_canonical_id`` for the
+        clusters whose winner changed, so callers can report what moved.
+        """
+        moved: Dict[str, str] = {}
+        for old_canonical, members in list(self._clusters.items()):
+            # max() with a stable key over arrival order keeps ties first-seen.
+            best = max(members, key=lambda sid: (self._scores.get(sid, 0.0), -members.index(sid)))
+            if best == old_canonical:
+                continue
+            self._clusters[best] = members
+            del self._clusters[old_canonical]
+            for member in members:
+                self._cluster_of[member] = best
+
+            # Every lookup keyed by canonical id must follow the move, or a later
+            # batch dedups against the demoted leader: `_exact_hash_map` would
+            # return it for an exact copy, and `_cluster_signatures` would make
+            # near-duplicates cluster under an id that is no longer canonical.
+            for norm_hash, canonical_id in list(self._exact_hash_map.items()):
+                if canonical_id == old_canonical:
+                    self._exact_hash_map[norm_hash] = best
+            if old_canonical in self._cluster_signatures:
+                self._cluster_signatures[best] = self._cluster_signatures.pop(old_canonical)
+
+            moved[old_canonical] = best
+        return moved
 
     @staticmethod
     def extract_series_metadata(title: str) -> Dict[str, Any]:

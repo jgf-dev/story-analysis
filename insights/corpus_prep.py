@@ -1,16 +1,19 @@
 """Streaming full-corpus ingestion for the insight platform.
 
-Reads the 18.78 GB `stories_clean.csv` export with bounded memory, runs the
-JGF-4 per-story pipeline (clean -> safety -> metrics -> quality -> tags ->
-TTS metadata), then applies global exact + near-duplicate deduplication
-(numpy-vectorized MinHash signatures with banded LSH) and writes a compact
-SQLite catalog.
+Reads the ~18.8 GB ``stories_clean.csv`` export with bounded memory, runs the
+Catalog Row adapter (``pipeline.catalog_row``) per row, then applies global
+exact + near-duplicate deduplication and writes a compact SQLite catalogue.
+
+This module owns the streaming loop only. Its parts live in focused modules:
+
+- ``insights.minhash``      — signatures, banded LSH, dedup state
+- ``insights.catalog_db``   — SQLite schema and row writer
+- ``insights.checkpoint``   — resumable byte-offset checkpoint
+- ``insights.error_report`` — bounded failure accounting
 
 Design constraints (JGF-12):
-- Memory bounded: story batches are processed and released; signatures are
-  stored as uint32 arrays; full text is zlib-compressed blobs only for
-  canonical, safety-passing Tier 1/2 stories.
-- Resumable: `ingest_state.json` stores the CSV byte offset and row count;
+- Memory bounded: batches are processed and released; signatures are uint32.
+- Resumable: the byte offset lives in the catalogue's ``meta.ingest_state``;
   dedup state is rebuilt from the DB on resume.
 - Deterministic: fixed hash coefficients, no RNG.
 
@@ -21,233 +24,122 @@ dataset; the download URL must not be committed or logged anywhere.
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
 import json
-import re
-import sqlite3
 import sys
 import time
-import zlib
 from collections import Counter
+from dataclasses import asdict
 from typing import Any
 
 import numpy as np
 
+from insights.catalog_db import (
+    INSERT_SQL,
+    PREVIEW_CHARS,
+    SCHEMA,
+    insert_story,
+    open_db,
+    story_row,
+)
+from insights.checkpoint import MAX_ERROR_SIGNATURES, IngestCheckpoint
+from insights.error_report import (
+    FAILED_ID_SAMPLE,
+    ErrorReport,
+    error_signature,
+    report_failures,
+)
+from insights.minhash import (
+    BAND_ROWS,
+    BANDS,
+    MINHASH_SOURCE_CHARS,
+    NEAR_DUP_THRESHOLD,
+    NUM_PERMUTATIONS,
+    SHINGLE_K,
+    BandedDeduper,
+    band_keys,
+    minhash_signature,
+    normalized_hash,
+    signature_similarity,
+)
+from pipeline.catalog_row import analyze_story, normalize_row
+
 csv.field_size_limit(64 * 1024 * 1024)  # story fields exceed the 128KB default
 
-from pipeline.profiler import StoryProfiler
-from pipeline.quality import StoryQualityScorer
-from pipeline.schemas import QualityTier, SafetyVerdict
-from pipeline.tagging import StoryTaxonomyTagger
-from pipeline.tts_prioritizer import TTSPrioritizer
-
-# ---------------------------------------------------------------------------
-# Tunables
-# ---------------------------------------------------------------------------
-
-NUM_PERMUTATIONS = 128  # MinHash permutations
-BAND_ROWS = 4  # rows per LSH band
-BANDS = NUM_PERMUTATIONS // BAND_ROWS
-MINHASH_SOURCE_CHARS = 30_000  # signature source: first N cleaned chars
-SHINGLE_K = 5  # word k-shingles
-NEAR_DUP_THRESHOLD = 0.80  # signature similarity for near-duplicate
 BATCH_ROWS = 300  # rows per work unit
-COMMIT_ROWS = 600  # SQLite commit interval
-PREVIEW_CHARS = 8_000  # stored preview length for all stories
-KEEP_FULL_TEXT_MAX_CHARS = 400_000  # cap on stored full text (defensive)
-MAX_ERROR_SIGNATURES = 100  # distinct error signatures kept in the report
-FAILED_ID_SAMPLE = 100  # unprocessed row ids listed in the final stats
+COMMIT_ROWS = 600  # rows between checkpoints
 
-# 32-bit Mersenne prime coefficients for MinHash (fixed for reproducibility).
-# Coefficients and shingle hashes are kept <= 2^31 so a*b fits in uint64
-# without overflow (an overflow here biases every permutation identically).
-_PRIME31 = (1 << 31) - 1
-
-
-def _coeff(seed: int) -> int:
-    x = (seed * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 & ((1 << 64) - 1)
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EB & ((1 << 64) - 1)
-    x ^= x >> 31
-    return (x % (_PRIME31 - 1)) + 1
-
-
-_COEFF_A = np.array([_coeff(i * 2 + 1) for i in range(1, NUM_PERMUTATIONS + 1)], dtype=np.uint64)
-_COEFF_B = np.array([_coeff(i * 2 + 2) for i in range(1, NUM_PERMUTATIONS + 1)], dtype=np.uint64)
-
-
-def _mix64(x: np.ndarray) -> np.ndarray:
-    x = x ^ (x >> np.uint64(30))
-    x = x * np.uint64(0xBF58476D1CE4E5B9)
-    x = x ^ (x >> np.uint64(27))
-    x = x * np.uint64(0x94D049BB133111EB)
-    x = x ^ (x >> np.uint64(31))
-    return x
-
-
-# ---------------------------------------------------------------------------
-# MinHash + banded LSH
-# ---------------------------------------------------------------------------
-
-_WORD_CACHE: dict[str, int] = {}
-
-
-def _word_id(word: str) -> int:
-    wid = _WORD_CACHE.get(word)
-    if wid is None:
-        wid = int.from_bytes(hashlib.blake2b(word.encode("utf-8"), digest_size=8).digest(), "little")
-        if len(_WORD_CACHE) < 3_000_000:
-            _WORD_CACHE[word] = wid
-    return wid
-
-
-def _shingle_hashes(text: str) -> np.ndarray:
-    """Word k-shingles hashed to well-distributed uint64 ids (deterministic)."""
-    words = text.split()
-    if len(words) < SHINGLE_K:
-        if not words:
-            return np.zeros(0, dtype=np.uint64)
-        joined = " ".join(words).encode("utf-8")
-        return np.array([int.from_bytes(hashlib.blake2b(joined, digest_size=8).digest(), "little")], dtype=np.uint64)
-    # Hash each word once (cached), then combine positionally (rolling shingle).
-    word_hashes = np.array([_word_id(w) for w in words], dtype=np.uint64)
-    base = np.uint64(1_000_003)
-    rolling = np.zeros(len(words) - SHINGLE_K + 1, dtype=np.uint64)
-    for off in range(SHINGLE_K):
-        wh = word_hashes[off : off + len(rolling)]
-        rolling = rolling * base + wh
-    return _mix64(rolling)
-
-
-def minhash_signature(text: str) -> np.ndarray:
-    """128-dim MinHash signature of the first MINHASH_SOURCE_CHARS of text."""
-    shingles = _shingle_hashes(text[:MINHASH_SOURCE_CHARS])
-    if shingles.size == 0:
-        return np.zeros(NUM_PERMUTATIONS, dtype=np.uint32)
-    h = shingles % np.uint64(_PRIME31)
-    # (A[:, None] * h[None, :] + B[:, None]) % PRIME31 -> min over shingles.
-    # A, B, h < 2^31 so the product fits uint64 without overflow.
-    vals = (np.multiply.outer(_COEFF_A, h) + _COEFF_B[:, None]) % np.uint64(_PRIME31)
-    sig = vals.min(axis=1).astype(np.uint32)
-    return sig
-
-
-def signature_similarity(sig_a: np.ndarray, sig_b: np.ndarray) -> float:
-    """Fraction of equal permutation slots — unbiased Jaccard estimate."""
-    if sig_a is None or sig_b is None or sig_a.size == 0:
-        return 0.0
-    return float(np.mean(sig_a == sig_b))
-
-
-def band_keys(sig: np.ndarray) -> list[int]:
-    """Banded LSH keys: hash of each consecutive BAND_ROWS signature slots."""
-    keys = []
-    for b in range(BANDS):
-        chunk = sig[b * BAND_ROWS : (b + 1) * BAND_ROWS]
-        keys.append(int.from_bytes(chunk.tobytes(), "little") & ((1 << 62) - 1))
-    return keys
-
-
-class BandedDeduper:
-    """Global exact + near-duplicate dedup with banded MinHash LSH."""
-
-    def __init__(self, near_dup_threshold: float = NEAR_DUP_THRESHOLD):
-        self.threshold = near_dup_threshold
-        self.exact_map: dict[str, int] = {}  # normalized sha256 -> story id
-        self.sigs: dict[int, np.ndarray] = {}  # canonical id -> signature
-        self.buckets: list[dict[int, list[int]]] = [{} for _ in range(BANDS)]
-
-    def add_exact(self, norm_hash: str, story_id: int) -> None:
-        self.exact_map[norm_hash] = story_id
-
-    def register_canonical(self, story_id: int, sig: np.ndarray) -> None:
-        self.sigs[story_id] = sig
-        for band, key in enumerate(band_keys(sig)):
-            self.buckets[band].setdefault(key, []).append(story_id)
-
-    def find_duplicate(self, norm_hash: str, sig: np.ndarray) -> int | None:
-        """Return canonical story id this row duplicates, else None."""
-        if norm_hash in self.exact_map:
-            return self.exact_map[norm_hash]
-        seen: set = set()
-        for band, key in enumerate(band_keys(sig)):
-            for cand in self.buckets[band].get(key, ()):
-                if cand in seen:
-                    continue
-                seen.add(cand)
-                if signature_similarity(sig, self.sigs[cand]) >= self.threshold:
-                    return cand
-        return None
-
-    def state_size(self) -> int:
-        return len(self.exact_map)
-
-
-def normalized_hash(text: str) -> str:
-    normalized = " ".join(text.lower().split())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+__all__ = [
+    "BAND_ROWS",
+    "BANDS",
+    "BATCH_ROWS",
+    "COMMIT_ROWS",
+    "FAILED_ID_SAMPLE",
+    "INSERT_SQL",
+    "MAX_ERROR_SIGNATURES",
+    "MINHASH_SOURCE_CHARS",
+    "NEAR_DUP_THRESHOLD",
+    "NUM_PERMUTATIONS",
+    "PREVIEW_CHARS",
+    "SCHEMA",
+    "SHINGLE_K",
+    "BandedDeduper",
+    "ErrorReport",
+    "FullCorpusIngester",
+    "IngestCheckpoint",
+    "band_keys",
+    "error_signature",
+    "insert_story",
+    "main",
+    "minhash_signature",
+    "normalized_hash",
+    "open_db",
+    "process_batch",
+    "process_row",
+    "process_rows",
+    "report_failures",
+    "signature_similarity",
+    "story_row",
+]
 
 
 # ---------------------------------------------------------------------------
 # Per-row processing (worker payload)
 # ---------------------------------------------------------------------------
 
-_PROFILER = StoryProfiler()
-_SCORER = StoryQualityScorer()
-_TAGGER = StoryTaxonomyTagger()
-_TTS = TTSPrioritizer()
+
+def _catalog_id(row: dict[str, Any]) -> int | str:
+    raw_id = str(row.get("id", "")).strip()
+    return int(raw_id) if raw_id.isdigit() else str(row.get("id"))
 
 
 def process_row(row: dict[str, Any]) -> dict[str, Any]:
-    """Run the JGF-4 per-story pipeline on one CSV row (no dedup yet)."""
-    content = row.get("content") or ""
-    title = (row.get("title") or "").strip()
-    if not title or title.lower() in ("unknown", "untitled story", "untitled"):
-        slug = (row.get("story_slug") or "").replace("-", " ").title()
-        title = slug if slug else "Untitled Story"
-    author = (row.get("author_name") or "").strip()
-    if not author or author.lower() in ("unknown", "unknown / anonymous", "anonymous"):
-        author = "Unknown / Anonymous"
+    """Run the per-story pipeline on one CSV row (no dedup yet).
 
-    header_title, header_author = StoryProfiler.extract_metadata_from_headers(content[:4000], default_title=title, default_author=author)
-    if header_title:
-        title = header_title
-    if header_author and author == "Unknown / Anonymous":
-        author = header_author
+    Normalisation and the chain live in ``pipeline.catalog_row`` so this row and
+    the batch CLI produce the same Story Analysis. This projects that analysis
+    into the flat shape the SQLite writer consumes.
+    """
+    raw = normalize_row(row)
+    analysis = analyze_story(raw)
+    metrics = analysis.metrics
+    quality = analysis.quality
+    taxonomy = analysis.taxonomy
 
-    tags = []
-    if row.get("orientation"):
-        tags.append(row["orientation"])
-    if row.get("category"):
-        tags.append(row["category"])
-
-    clean = _PROFILER.clean_text(content, header_scan_chars=3000)
-    safety = _PROFILER.audit_safety(clean, tags)
-    metrics = _PROFILER.calculate_text_metrics(clean, density_scan_chars=15000)
-    quality = _SCORER.evaluate(clean, metrics)
-    taxonomy = _TAGGER.tag_story(clean[:8000], title, tags, metrics)
-    tts_meta = _TTS.generate_tts_metadata(
-        story_text=clean,
-        quality_score=quality.total_score,
-        dialogue_ratio=metrics["dialogue_ratio"],
-        word_count=metrics["word_count"],
-        archetypes=taxonomy.character_archetypes,
-    )
     return {
-        "id": int(row["id"]) if str(row.get("id", "")).strip().isdigit() else str(row.get("id")),
-        "title": title,
-        "author": author,
+        "id": _catalog_id(row),
+        "title": raw.title,
+        "author": raw.author,
         "category": row.get("category") or "",
         "orientation": row.get("orientation") or "",
         "path": row.get("path") or "",
         "publication_date": row.get("publication_date") or "",
         "url": row.get("url") or "",
         "raw_word_count": int(row.get("word_count") or 0),
-        "clean_text": clean,
-        "metrics": metrics,
-        "safety": safety.verdict.value,
-        "safety_terms": list(safety.flagged_terms),
+        "clean_text": analysis.clean_text,
+        "metrics": asdict(metrics),
+        "safety": analysis.safety.verdict.value,
+        "safety_terms": list(analysis.safety.flagged_terms),
         "quality": {
             "formatting": quality.formatting_cleanliness,
             "structural": quality.structural_arc,
@@ -267,7 +159,7 @@ def process_row(row: dict[str, Any]) -> dict[str, Any]:
             "pacing": taxonomy.pacing,
             "duration_tier": taxonomy.duration_tier.value,
         },
-        "tts_minutes": tts_meta.estimated_duration_min,
+        "tts_minutes": analysis.tts.estimated_duration_min,
     }
 
 
@@ -288,30 +180,23 @@ def process_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-_ERROR_DIGITS = re.compile(r"\d+")
-
-
-def error_signature(message: str) -> str:
-    """Collapse an error message to a stable type signature.
-
-    Digits are replaced with ``#`` so that messages differing only by a row id
-    or character offset group together, making the distinct-cause count
-    meaningful.
-    """
-    return _ERROR_DIGITS.sub("#", message).strip()[:200]
-
-
-def process_batch(pool, raw_batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def process_batch(
+    pool, raw_batch: list[dict[str, Any]], workers: int | None = None
+) -> list[dict[str, Any]]:
     """Process a batch, splitting it across workers for real parallelism.
 
     ``pool.map(func, (raw_batch,))`` submits the whole batch as a single task
-    and therefore runs on one worker only (the rest idle). Split the batch into
-    one contiguous chunk per process so every worker participates while
-    preserving the original row order.
+    and therefore runs on one worker only. Split the batch into one contiguous
+    chunk per worker so every worker participates while preserving row order.
+
+    ``workers`` is passed explicitly so a fake pool is usable in tests; when it
+    is omitted the pool's own size is used.
     """
     if pool is None:
         return process_rows(raw_batch)
-    n_workers = max(1, getattr(pool, "_processes", 1) or 1)
+    if workers is None:
+        workers = getattr(pool, "_processes", 1) or 1
+    n_workers = max(1, workers)
     if n_workers == 1 or len(raw_batch) <= 1:
         return pool.map(process_rows, (raw_batch,))[0]
     chunk_size = (len(raw_batch) + n_workers - 1) // n_workers
@@ -327,220 +212,65 @@ def _norm_text_for_hash(clean_text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# SQLite catalog
-# ---------------------------------------------------------------------------
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS stories (
-  id INTEGER PRIMARY KEY,
-  title TEXT NOT NULL,
-  author TEXT,
-  category TEXT,
-  orientation TEXT,
-  path TEXT,
-  publication_date TEXT,
-  url TEXT,
-  raw_word_count INTEGER,
-  word_count INTEGER,
-  char_count INTEGER,
-  paragraph_count INTEGER,
-  avg_sentence_len REAL,
-  dialogue_ratio REAL,
-  ttr REAL,
-  sensory_density REAL,
-  explicit_density REAL,
-  safety_verdict TEXT,
-  safety_terms TEXT,
-  quality_formatting REAL, quality_structural REAL, quality_prose REAL,
-  quality_dialogue REAL, quality_tts REAL, quality_total REAL,
-  quality_tier TEXT, quality_penalties TEXT,
-  tropes TEXT, archetypes TEXT, settings TEXT,
-  heat_level INTEGER, pov TEXT, pacing TEXT, duration_tier TEXT,
-  tts_minutes REAL,
-  exact_hash TEXT,
-  sig BLOB,
-  is_canonical INTEGER DEFAULT 1,
-  dup_of INTEGER,
-  preview TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_stories_tier ON stories(quality_tier);
-CREATE INDEX IF NOT EXISTS idx_stories_category ON stories(category);
-CREATE INDEX IF NOT EXISTS idx_stories_date ON stories(publication_date);
-CREATE INDEX IF NOT EXISTS idx_stories_safety ON stories(safety_verdict);
-CREATE TABLE IF NOT EXISTS story_text (
-  id INTEGER PRIMARY KEY,
-  full_text BLOB
-);
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-"""
-
-
-def open_db(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
-    conn.executescript(SCHEMA)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    return conn
-
-
-INSERT_SQL = """INSERT INTO stories (
-  id, title, author, category, orientation, path, publication_date, url,
-  raw_word_count, word_count, char_count, paragraph_count, avg_sentence_len,
-  dialogue_ratio, ttr, sensory_density, explicit_density,
-  safety_verdict, safety_terms,
-  quality_formatting, quality_structural, quality_prose, quality_dialogue,
-  quality_tts, quality_total, quality_tier, quality_penalties,
-  tropes, archetypes, settings, heat_level, pov, pacing, duration_tier,
-  tts_minutes, exact_hash, sig, is_canonical, dup_of, preview
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
-
-
-def story_row(story: dict[str, Any], is_canonical: bool, dup_of: int | None, sig: bytes | None, norm_hash: str) -> tuple:
-    m = story["metrics"]
-    q = story["quality"]
-    t = story["taxonomy"]
-    text = story["clean_text"]
-    return (
-        story["id"],
-        story["title"],
-        story["author"],
-        story["category"],
-        story["orientation"],
-        story["path"],
-        story["publication_date"],
-        story["url"],
-        story["raw_word_count"],
-        m["word_count"],
-        m["char_count"],
-        m["paragraph_count"],
-        m["avg_sentence_len"],
-        m["dialogue_ratio"],
-        m["ttr"],
-        m["sensory_density"],
-        m["explicit_density"],
-        story["safety"],
-        json.dumps(story["safety_terms"]),
-        q["formatting"],
-        q["structural"],
-        q["prose"],
-        q["dialogue"],
-        q["tts"],
-        q["total"],
-        q["tier"],
-        json.dumps(q["penalties"]),
-        json.dumps(t["tropes"]),
-        json.dumps(t["archetypes"]),
-        json.dumps(t["settings"]),
-        t["heat"],
-        t["pov"],
-        t["pacing"],
-        t["duration_tier"],
-        story["tts_minutes"],
-        norm_hash,
-        sig,
-        1 if is_canonical else 0,
-        dup_of,
-        text[:PREVIEW_CHARS],
-    )
-
-
-# ---------------------------------------------------------------------------
 # Main ingester
 # ---------------------------------------------------------------------------
 
 
 class FullCorpusIngester:
-    def __init__(self, db_path: str, state_path: str, near_dup_threshold: float = NEAR_DUP_THRESHOLD):
+    def __init__(
+        self,
+        db_path: str,
+        state_path: str | None = None,
+        near_dup_threshold: float = NEAR_DUP_THRESHOLD,
+    ):
+        """``state_path`` is accepted for backward compatibility and ignored.
+
+        The checkpoint lives in the catalogue's ``meta.ingest_state`` row, so the
+        state and the data it describes cannot diverge.
+        """
         self.db_path = db_path
-        self.state_path = state_path
         self.conn = open_db(db_path)
         self.deduper = BandedDeduper(near_dup_threshold)
-        self.rows_done = 0
-        self.last_offset = 0
-        self._cur_offset = 0
-        self._seen_ids: set = set()
-        self._dedup_loaded = False
+        self.checkpoint = IngestCheckpoint(self.conn)
+        self.errors = ErrorReport()
+        self._read_rows = self.checkpoint.rows_done
+        self._cur_offset = self.checkpoint.last_offset
         self._pending_since_commit = 0
-        self._failed_id_sample: list[str] = []
-        self._error_types: Counter = Counter()
         self._t_start = time.time()
-        self._load_state()
 
-    # -- state -------------------------------------------------------------
-    def _load_state(self) -> None:
-        cur = self.conn.execute("SELECT value FROM meta WHERE key='ingest_state'")
-        row = cur.fetchone()
-        if row:
-            state = json.loads(row[0])
-            self.rows_done = state["rows_done"]
-            self.last_offset = state["last_offset"]
+    # Checkpoint is the single owner of resume state; these are conveniences.
+    @property
+    def rows_done(self) -> int:
+        return self.checkpoint.rows_done
 
-    def _save_state(self) -> None:
-        state = {
-            "rows_done": self.rows_done,
-            "last_offset": self.last_offset,
-            # Written for post-mortem inspection of the meta table only: the
-            # counters are per-run and are not read back, so a failed run's
-            # report is never mixed into the next run's.
-            "error_types": dict(self._error_types.most_common(MAX_ERROR_SIGNATURES)),
-        }
-        self.conn.execute("INSERT INTO meta (key, value) VALUES ('ingest_state', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(state),))
-        self.conn.commit()
-
-    def _record_error(self, kind: str, message: str, row_id: Any = None) -> None:
-        """Tally one failure under a bounded set of signatures.
-
-        The signature set is capped so that an error embedding a varying value
-        (a filename, a snippet) cannot grow the report or the stored state
-        without limit; overflow is folded into a single bucket.
-        """
-        signature = f"{kind}: {error_signature(message)}"
-        if signature in self._error_types or len(self._error_types) < MAX_ERROR_SIGNATURES:
-            self._error_types[signature] += 1
-        else:
-            self._error_types["(other distinct error types)"] += 1
-        if row_id is not None and len(self._failed_id_sample) < FAILED_ID_SAMPLE:
-            self._failed_id_sample.append(str(row_id))
-
-    def _load_dedup_state(self) -> None:
-        """Rebuild exact map + LSH buckets from committed canonical rows."""
-        if self._dedup_loaded:
-            return
-        for norm_hash, sid, sig_blob in self.conn.execute("SELECT exact_hash, id, sig FROM stories WHERE is_canonical=1 AND sig IS NOT NULL"):
-            self.deduper.add_exact(norm_hash, sid)
-            if sig_blob is not None:
-                self.deduper.register_canonical(sid, np.frombuffer(sig_blob, dtype=np.uint32))
-        self._dedup_loaded = True
+    @property
+    def last_offset(self) -> int:
+        return self.checkpoint.last_offset
 
     # -- dedup --------------------------------------------------------------
-    def _decide(self, story: dict[str, Any]) -> tuple[bool, int | None, str]:
+    def _find_duplicate(self, story: dict[str, Any]) -> tuple[int | None, np.ndarray, str]:
+        """Return (dup_of, signature, norm_hash) without mutating dedup state."""
         text = story["clean_text"]
-        if not text.strip():
-            return False, None, ""
         norm_hash = normalized_hash(_norm_text_for_hash(text))
         sig = minhash_signature(text)
-        dup_of = self.deduper.find_duplicate(norm_hash, sig)
-        if dup_of is None:
-            self.deduper.add_exact(norm_hash, story["id"])
-            self.deduper.register_canonical(story["id"], sig)
-            return True, None, norm_hash
-        return False, dup_of, norm_hash
+        return self.deduper.find_duplicate(norm_hash, sig), sig, norm_hash
+
+    def _register_canonical(self, story_id: int, sig: np.ndarray, norm_hash: str) -> None:
+        """Only called *after* a successful write, so no phantom canonical."""
+        self.deduper.add_exact(norm_hash, story_id)
+        self.deduper.register_canonical(story_id, sig)
 
     # -- writer --------------------------------------------------------------
-    def _write(self, story: dict[str, Any], is_canonical: bool, dup_of: int | None, norm_hash: str) -> None:
-        text = story["clean_text"]
-        sig = self.deduper.sigs.get(story["id"])
+    def _write(
+        self,
+        story: dict[str, Any],
+        is_canonical: bool,
+        dup_of: int | None,
+        sig: np.ndarray | None,
+        norm_hash: str,
+    ) -> None:
         sig_bytes = sig.tobytes() if sig is not None else None
-        self.conn.execute(INSERT_SQL, story_row(story, is_canonical, dup_of, sig_bytes, norm_hash))
-        keep_full = (
-            is_canonical
-            and story["safety"] == SafetyVerdict.PASS.value
-            and story["quality"]["tier"] in (QualityTier.TIER_1_MASTER.value, QualityTier.TIER_2_SECONDARY.value)
-            and story["metrics"]["word_count"] >= 150
-        )
-        if keep_full and text:
-            blob = zlib.compress(text[:KEEP_FULL_TEXT_MAX_CHARS].encode("utf-8"), level=1)
-            self.conn.execute("INSERT OR REPLACE INTO story_text (id, full_text) VALUES (?,?)", (story["id"], blob))
+        insert_story(self.conn, story, is_canonical, dup_of, sig_bytes, norm_hash)
 
     # -- main loop -----------------------------------------------------------
     def ingest(self, csv_path: str, limit: int | None = None, progress_every: int = 20000, workers: int = 2) -> dict[str, Any]:
@@ -548,19 +278,17 @@ class FullCorpusIngester:
 
         stats = Counter()
         canonical_stats = Counter()
-        # Per-run diagnostics: reset so a second ingest() on the same instance
-        # does not inherit the previous run's failure report.
-        self._error_types = Counter()
-        self._failed_id_sample = []
+        self.errors.reset()
         self._load_dedup_state()
-        self._load_seen_ids()
+        self.checkpoint.load_seen_ids()
+        self._read_rows = self.checkpoint.rows_done
         fieldnames = self._fieldnames(csv_path)
         ctx = get_context("fork")
 
         def read_batches():
             """Yield raw row batches while tracking byte-offset checkpoints."""
             with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as f:
-                if self.last_offset:
+                if self.checkpoint.last_offset:
                     # last_offset is always a completed-record boundary (it is
                     # captured only after a full CSV record is parsed), so seek
                     # lands exactly at the start of the next record. Do NOT
@@ -573,6 +301,12 @@ class FullCorpusIngester:
                 quote_count = 0
                 batch: list[dict[str, Any]] = []
                 offset = self.last_offset
+                # `limit` counts rows *processed*, not rows read. On a resumed
+                # run the first rows from `last_offset` are usually already in
+                # `seen_ids`; counting them would let the limit be consumed
+                # entirely by rereads, so the run would stop before reaching a
+                # single new row.
+                new_rows = 0
                 while True:
                     line = f.readline()
                     if not line:
@@ -584,12 +318,15 @@ class FullCorpusIngester:
                         row = next(csv.reader(io.StringIO("".join(buf))))
                         buf = []
                         quote_count = 0
-                        batch.append({name: row[i] if i < len(row) else "" for i, name in enumerate(fieldnames)})
+                        parsed = {name: row[i] if i < len(row) else "" for i, name in enumerate(fieldnames)}
+                        batch.append(parsed)
                         self._read_rows += 1
                         offset = f.tell()
-                        if limit and self._read_rows >= limit:
-                            yield batch, offset, True
-                            return
+                        if _catalog_id(parsed) not in self.checkpoint.seen_ids:
+                            new_rows += 1
+                            if limit and new_rows >= limit:
+                                yield batch, offset, True
+                                return
                         if len(batch) >= BATCH_ROWS:
                             yield batch, offset, False
                             batch = []
@@ -599,8 +336,8 @@ class FullCorpusIngester:
         self._read_rows = self.rows_done
         pool = ctx.Pool(processes=max(1, workers)) if workers > 1 else None
         try:
-            for raw_batch, offset, is_last in read_batches():
-                stories = process_batch(pool, raw_batch)
+            for raw_batch, offset, _is_last in read_batches():
+                stories = process_batch(pool, raw_batch, workers=workers)
                 self._flush_batch(stories, offset, stats, canonical_stats)
                 if self.rows_done % progress_every < BATCH_ROWS and self.rows_done:
                     self._log_progress(stats)
@@ -608,20 +345,137 @@ class FullCorpusIngester:
             if pool is not None:
                 pool.close()
                 pool.join()
-        self._save_state()
-        return self._final_stats(stats, canonical_stats)
+        self.checkpoint.rows_done = self._read_rows
+        # Record the offset the reader actually reached. Without this, a run
+        # that ends before `COMMIT_ROWS` pending rows leaves `last_offset` at
+        # 0 while storing `rows_done`, and every later resume rereads the file
+        # from the top. Only advance on an unblocked run: a failed batch must
+        # keep the checkpoint behind it (see `checkpoint.py`).
+        if not stats["blocked_batches"] and self._cur_offset is not None:
+            self.checkpoint.last_offset = self._cur_offset
+        self.checkpoint.save(self.errors.types)
+        elected = self._elect_canonicals()
+        return self._final_stats(stats, canonical_stats, elected)
+
+    def _elect_canonicals(self) -> int:
+        """Re-point each cluster at its highest-scoring member.
+
+        INGESTION_SPECIFICATION Stage 4: "Highest score among cluster members is
+        elected ``is_canonical = True``". The streaming loop elects first-seen,
+        because a cluster is still forming while rows stream past; this corrects
+        that once the batch is written.
+
+        Runs against the catalogue rather than in memory, so it also works on a
+        resumed run and is idempotent. Returns the number of clusters whose
+        canonical changed.
+        """
+        conn = self.conn
+        # Recover clusters: canonical rows plus the duplicates pointing at them.
+        clusters: dict[int, list[int]] = {}
+        for sid, dup_of in conn.execute(
+            "SELECT id, dup_of FROM stories WHERE dup_of IS NOT NULL"
+        ):
+            clusters.setdefault(dup_of, []).append(sid)
+        for (sid,) in conn.execute("SELECT id FROM stories WHERE is_canonical=1"):
+            clusters.setdefault(sid, []).append(sid)
+
+        # Repair orphans: a row that is neither canonical nor has dup_of belongs
+        # to no cluster, so it is invisible to every aggregate. They arise from
+        # older ingests (the observed cases are empty stories sharing
+        # exact_hash = ""). Group them by exact_hash — their real identity — and
+        # elect one canonical for each group. An empty hash is a real identity
+        # here: every empty story is the same empty story.
+        orphans = conn.execute(
+            "SELECT id, exact_hash FROM stories WHERE is_canonical=0 AND dup_of IS NULL"
+        ).fetchall()
+        by_hash: dict[str, list[int]] = {}
+        for sid, exact_hash in orphans:
+            by_hash.setdefault(exact_hash, []).append(sid)
+        for group in by_hash.values():
+            # One cluster per hash. The first id is a placeholder canonical; the
+            # score-based election below then normalises every member and picks
+            # the winner, which for equal scores is the lowest id (deterministic).
+            clusters[group[0]] = group
+
+        moved = 0
+        for old_canonical, members in clusters.items():
+            best = conn.execute(
+                "SELECT id FROM stories WHERE id IN ({}) "
+                "ORDER BY quality_total DESC, id ASC LIMIT 1".format(
+                    ",".join("?" * len(members))
+                ),
+                members,
+            ).fetchone()[0]
+
+            # Normalise EVERY member, not only when the winner changes: an orphan
+            # folded into a cluster needs its dup_of set even when the leader
+            # already scores highest.
+            for member in members:
+                if member == best:
+                    continue
+                conn.execute(
+                    "UPDATE stories SET is_canonical=0, dup_of=? WHERE id=?",
+                    (best, member),
+                )
+            conn.execute(
+                "UPDATE stories SET is_canonical=1, dup_of=NULL WHERE id=?", (best,)
+            )
+
+            # Move the stored full text to the new canonical. Every eligible row
+            # now has a blob of its own (see `catalog_db.is_text_eligible`), so
+            # the winner normally already owns one; borrow the demoted leader's
+            # only when it does not, which is what rescues rows written by an
+            # older ingest that stored text for the provisional canonical alone.
+            has_best = conn.execute(
+                "SELECT 1 FROM story_text WHERE id=?", (best,)
+            ).fetchone()
+            if not has_best:
+                row = conn.execute(
+                    "SELECT full_text FROM story_text WHERE id=?", (old_canonical,)
+                ).fetchone()
+                if row is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO story_text (id, full_text) VALUES (?,?)",
+                        (best, row[0]),
+                    )
+
+            if best != old_canonical:
+                moved += 1
+
+        # Drop every body that does not belong to a canonical row, in one
+        # statement rather than per cluster: `story_text` means "the canonical's
+        # body", and because eligibility no longer depends on canonical status
+        # every duplicate stored one too. Doing this after the loop also covers
+        # clusters whose leader did not change, and keeps the cost independent of
+        # the number of clusters.
+        pruned = conn.execute(
+            "DELETE FROM story_text WHERE id NOT IN "
+            "(SELECT id FROM stories WHERE is_canonical=1)"
+        ).rowcount
+
+        # Commit unconditionally: orphan repairs change rows even when no
+        # canonical moved.
+        conn.commit()
+        if moved:
+            print(f"[ingest] elected a higher-scoring canonical in {moved:,} cluster(s)", flush=True)
+        if orphans:
+            print(f"[ingest] repaired {len(orphans):,} row(s) that belonged to no cluster", flush=True)
+        if pruned:
+            print(f"[ingest] pruned {pruned:,} non-canonical stored text blob(s)", flush=True)
+        return moved
 
     def _fieldnames(self, csv_path: str) -> list[str]:
         with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as f:
             return next(csv.reader(f))
 
-    def _load_seen_ids(self) -> None:
-        """On resume, avoid re-inserting rows that were committed but not
-        checkpointed when the previous run crashed."""
-        self._seen_ids: set = set()
-        if self.rows_done > 0:
-            for (sid,) in self.conn.execute("SELECT id FROM stories"):
-                self._seen_ids.add(sid)
+    def _load_dedup_state(self) -> None:
+        """Rebuild exact map + LSH buckets from committed canonical rows."""
+        for norm_hash, sid, sig_blob in self.conn.execute(
+            "SELECT exact_hash, id, sig FROM stories WHERE is_canonical=1 AND sig IS NOT NULL"
+        ):
+            self.deduper.add_exact(norm_hash, sid)
+            if sig_blob is not None:
+                self.deduper.register_canonical(sid, np.frombuffer(sig_blob, dtype=np.uint32))
 
     def _flush_batch(self, stories: list[dict[str, Any]], offset: int, stats, canonical_stats) -> None:
         batch_failed = 0
@@ -629,32 +483,51 @@ class FullCorpusIngester:
             if story.get("__error__"):
                 batch_failed += 1
                 stats["errors"] += 1
-                self._record_error("pipeline", story["__error__"], story.get("id"))
+                self.errors.record("pipeline", story["__error__"], story.get("id"))
                 if stats["errors"] <= 20:
                     print(f"[ingest] row {story.get('id')} error: {story['__error__']}", flush=True)
                 continue
             story_id = story["id"]
-            if story_id in self._seen_ids:
+            if story_id in self.checkpoint.seen_ids:
                 stats["reprocessed_skips"] += 1
                 continue
+
+            dedup_failed = False
             try:
-                is_canonical, dup_of, norm_hash = self._decide(story)
+                dup_of, sig, norm_hash = self._find_duplicate(story)
             except Exception as exc:
                 stats["dedup_errors"] += 1
                 batch_failed += 1
-                self._record_error("dedup", f"{type(exc).__name__}: {exc}", story_id)
-                is_canonical, dup_of, norm_hash = True, None, normalized_hash(_norm_text_for_hash(story["clean_text"]))
+                self.errors.record("dedup", f"{type(exc).__name__}: {exc}", story_id)
+                dup_of = None
+                # Keep the row but never register this placeholder signature:
+                # an all-zero signature matches every other zero signature at
+                # similarity 1.0, which would falsely deduplicate every later
+                # row that also failed dedup.
+                sig = np.zeros(NUM_PERMUTATIONS, dtype=np.uint32)
+                norm_hash = normalized_hash(_norm_text_for_hash(story["clean_text"]))
+                dedup_failed = True
+
+            is_canonical = dup_of is None
             try:
-                self._write(story, is_canonical, dup_of, norm_hash)
+                self._write(story, is_canonical, dup_of, sig, norm_hash)
             except Exception as exc:
                 # One malformed row must not abort a multi-hour full-corpus run.
                 stats["write_errors"] += 1
                 batch_failed += 1
-                self._record_error("write", f"{type(exc).__name__}: {exc}", story_id)
+                self.errors.record("write", f"{type(exc).__name__}: {exc}", story_id)
                 if stats["write_errors"] <= 20:
                     print(f"[ingest] row {story_id} write error: {type(exc).__name__}: {exc}", flush=True)
                 continue
-            self._seen_ids.add(story_id)
+
+            # Register only after the row is committed: a failed write must not
+            # leave a canonical id in the dedup state with no row behind it. A
+            # row whose dedup failed is also skipped, so its placeholder
+            # signature never enters the index.
+            if is_canonical and not dedup_failed:
+                self._register_canonical(story_id, sig, norm_hash)
+
+            self.checkpoint.seen_ids.add(story_id)
             stats["processed"] += 1
             if is_canonical:
                 canonical_stats["canonical"] += 1
@@ -663,37 +536,48 @@ class FullCorpusIngester:
             else:
                 canonical_stats["duplicates"] += 1
             self._pending_since_commit += 1
+
         self._cur_offset = offset
-        self.rows_done = self._read_rows
         if batch_failed:
             # A row in this batch raised. Advancing the checkpoint past it
             # would permanently skip it (last_offset is only ever seeked to,
             # never replayed), so the whole batch is retried by the next run.
-            # Rows that did commit are in _seen_ids and are skipped cheaply.
+            # Successful rows are still committed so the retry can skip them
+            # cheaply via seen_ids instead of re-inserting (which would hit the
+            # primary key); only the offset is held.
+            self.conn.commit()
+            self._pending_since_commit = 0
             stats["blocked_batches"] += 1
-            print(f"[ingest] checkpoint held at offset {self.last_offset}: {batch_failed} row(s) in this batch failed; they will be retried on the next run", flush=True)
-        elif not stats["blocked_batches"] and (self._pending_since_commit >= COMMIT_ROWS or offset >= 0):
+            print(
+                f"[ingest] checkpoint held at offset {self.checkpoint.last_offset}: "
+                f"{batch_failed} row(s) in this batch failed; they will be retried "
+                "on the next run",
+                flush=True,
+            )
+        elif not stats["blocked_batches"] and self._pending_since_commit >= COMMIT_ROWS:
             # The blocked_batches guard is sticky for the whole run: once any
             # batch has failed, a later successful batch must not advance the
             # checkpoint past the failed rows either.
-            self.conn.commit()
-            self.last_offset = self._cur_offset
-            self._save_state()
+            self.checkpoint.advance(self._cur_offset, self._read_rows)
             self._pending_since_commit = 0
 
     def _log_progress(self, stats) -> None:
         elapsed = max(time.time() - self._t_start, 0.001)
-        print(f"[ingest] rows={self.rows_done} elapsed={elapsed / 60:.1f}min rate={self.rows_done / elapsed:.0f}rows/s errors={stats['errors']}", flush=True)
+        print(
+            f"[ingest] rows={self.rows_done} elapsed={elapsed / 60:.1f}min "
+            f"rate={self.rows_done / elapsed:.0f}rows/s errors={stats['errors']}",
+            flush=True,
+        )
         if self._pending_since_commit:
             self.conn.commit()
             if stats["blocked_batches"]:
                 print("[ingest] checkpoint held (a batch failed since the last commit); progress is not advanced past failed rows", flush=True)
             else:
-                self.last_offset = self._cur_offset
-            self._save_state()
+                self.checkpoint.last_offset = self._cur_offset
+            self.checkpoint.save(self.errors.types)
             self._pending_since_commit = 0
 
-    def _final_stats(self, stats, canonical_stats) -> dict[str, Any]:
+    def _final_stats(self, stats, canonical_stats, elected: int = 0) -> dict[str, Any]:
         total_errors = stats["errors"] + stats["write_errors"] + stats["dedup_errors"]
         return {
             "rows_done": self.rows_done,
@@ -703,27 +587,15 @@ class FullCorpusIngester:
             "dedup_errors": stats["dedup_errors"],
             "total_errors": total_errors,
             "blocked_batches": stats["blocked_batches"],
-            "error_types": dict(self._error_types.most_common()),
-            "unprocessed_ids": list(self._failed_id_sample),
+            "error_types": dict(self.errors.types.most_common()),
+            "unprocessed_ids": list(self.errors.failed_ids),
             "reprocessed_skips": stats["reprocessed_skips"],
             "canonical": canonical_stats["canonical"],
             "duplicates": canonical_stats["duplicates"],
+            "canonicals_elected": elected,
             "tiers": {k: v for k, v in canonical_stats.items() if k.startswith("Tier")},
             "safety": {k[7:]: v for k, v in canonical_stats.items() if k.startswith("safety_")},
         }
-
-
-def _report_failures(result: dict[str, Any]) -> None:
-    """Print a loud, non-truncated summary of every distinct failure cause."""
-    total = result["total_errors"]
-    print(f"[ingest] FAILED: {total} row(s) could not be processed ({result['errors']} pipeline, {result['write_errors']} write, {result['dedup_errors']} dedup)", flush=True)
-    types = result.get("error_types") or {}
-    print(f"[ingest] distinct failure types: {len(types)}", flush=True)
-    for signature, count in types.items():
-        print(f"[ingest]   {count:>7,} x {signature}", flush=True)
-    if result.get("blocked_batches"):
-        print(f"[ingest] checkpoint was held for {result['blocked_batches']} batch(es); the failed rows were NOT skipped and will be retried on the next run", flush=True)
-    print("[ingest] treat this run as unsuccessful: no checkpoint was advanced past a failed row", flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -736,13 +608,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--workers", type=int, default=2, help="Row-processing workers")
     p.add_argument("--allow-errors", action="store_true", help="Exit 0 even when rows failed (default: fail the run)")
     args = p.parse_args(argv)
-    ingester = FullCorpusIngester(args.db, args.db + ".state.json")
+    ingester = FullCorpusIngester(args.db)
     result = ingester.ingest(args.csv, limit=args.limit, workers=args.workers)
     print(json.dumps(result, indent=2))
     with open(args.db + ".ingest_result.json", "w") as f:
         json.dump(result, f, indent=2)
     if result["total_errors"]:
-        _report_failures(result)
+        report_failures(result)
         if not args.allow_errors:
             sys.exit(1)
 

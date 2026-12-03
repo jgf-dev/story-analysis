@@ -10,25 +10,18 @@ from pipeline.schemas import (
     RawStory,
     SafetyVerdict,
     QualityTier,
-    HeatLevel,
     AudioDurationTier,
     ProcessedStory,
     SafetyAudit,
     QualityBreakdown,
 )
 from pipeline.profiler import StoryProfiler
-from pipeline.dedup import (
-    compute_exact_hash,
-    generate_shingles,
-    jaccard_similarity,
-    MinHashSignature,
-    StoryDeduplicator
-)
+from pipeline.dedup import StoryDeduplicator
 from pipeline.quality import StoryQualityScorer
 from pipeline.tagging import StoryTaxonomyTagger
 from pipeline.tts_prioritizer import TTSPrioritizer
 from pipeline.orchestrator import PipelineOrchestrator
-from pipeline.embeddings import VectorIndex, PurePythonVectorizer
+from pipeline.embeddings import VectorIndex
 from pipeline.cli import load_raw_stories, main as cli_main
 import tempfile
 import csv
@@ -87,10 +80,10 @@ The room was quiet."""
     def test_text_metrics_calculation(self):
         text = 'Marcus looked up with dark eyes. "You took your time out there," he whispered softly, his skin warm.'
         metrics = StoryProfiler.calculate_text_metrics(text)
-        self.assertTrue(metrics["word_count"] > 10)
-        self.assertTrue(metrics["dialogue_ratio"] > 0.0)
-        self.assertTrue(metrics["sensory_density"] > 0.0)
-        self.assertTrue(metrics["ttr"] > 0.5)
+        self.assertTrue(metrics.word_count > 10)
+        self.assertTrue(metrics.dialogue_ratio > 0.0)
+        self.assertTrue(metrics.sensory_density > 0.0)
+        self.assertTrue(metrics.ttr > 0.5)
 
 
 # (text, tags, expected verdict, label)
@@ -275,27 +268,27 @@ class TestDeduplication(unittest.TestCase):
         dedup = StoryDeduplicator(near_dup_threshold=0.80)
         story_text = "The mountain air had turned bitter by four in the afternoon."
 
-        is_can1, cluster1, sim1 = dedup.process_story("id_1", story_text)
-        self.assertTrue(is_can1)
-        self.assertEqual(cluster1, "id_1")
+        first = dedup.process_story("id_1", story_text)
+        self.assertTrue(first.is_canonical)
+        self.assertEqual(first.cluster_id, "id_1")
 
-        is_can2, cluster2, sim2 = dedup.process_story("id_2", story_text)
-        self.assertFalse(is_can2)
-        self.assertEqual(cluster2, "id_1")
-        self.assertEqual(sim2, 1.0)
+        second = dedup.process_story("id_2", story_text)
+        self.assertFalse(second.is_canonical)
+        self.assertEqual(second.cluster_id, "id_1")
+        self.assertEqual(second.similarity, 1.0)
 
     def test_near_duplicate_detection(self):
         dedup = StoryDeduplicator(near_dup_threshold=0.75)
         text_a = "Julian pulled his wool collar tighter as the mountain wind whipped across the porch of the remote Tahoe cabin. Marcus was waiting inside with hot coffee."
         text_b = "Julian pulled his wool collar tighter as the mountain wind whipped across the porch of the remote Tahoe cabin. Marcus was waiting inside with steaming hot coffee."
 
-        is_can_a, cl_a, _ = dedup.process_story("story_a", text_a)
-        self.assertTrue(is_can_a)
+        first = dedup.process_story("story_a", text_a)
+        self.assertTrue(first.is_canonical)
 
-        is_can_b, cl_b, sim_b = dedup.process_story("story_b", text_b)
-        self.assertFalse(is_can_b)
-        self.assertEqual(cl_b, "story_a")
-        self.assertTrue(sim_b >= 0.75)
+        second = dedup.process_story("story_b", text_b)
+        self.assertFalse(second.is_canonical)
+        self.assertEqual(second.cluster_id, "story_a")
+        self.assertTrue(second.similarity >= 0.75)
 
 
 class TestQualityScorer(unittest.TestCase):
@@ -513,6 +506,34 @@ class TestCSVLoading(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["id"], "101")
             self.assertEqual(rows[0]["title"], "Story 1")
+
+
+class TestSafetyHarnessOwnsNoRules(unittest.TestCase):
+    """The harness must attribute causes from the live rules, not copies."""
+
+    def test_harness_reuses_profiler_rule_constants(self):
+        from scripts import measure_safety
+
+        # The same objects the profiler validates at import.
+        from pipeline import profiler
+
+        self.assertIs(measure_safety.UNDERAGE_INDICATORS, profiler.UNDERAGE_INDICATORS)
+        self.assertIs(measure_safety.MANUAL_REVIEW_INDICATORS, profiler.MANUAL_REVIEW_INDICATORS)
+        self.assertIs(measure_safety.UNDERAGE_TAG_KEYWORDS, profiler.UNDERAGE_TAG_KEYWORDS)
+        self.assertIs(measure_safety.REGEX_PATTERNS, profiler.REGEX_PATTERNS)
+
+    def test_harness_does_not_restate_any_rule_regex(self):
+        source = Path("scripts/measure_safety.py").read_text()
+        self.assertNotIn("re.compile", source,
+                         "the harness must not compile its own safety rules")
+
+    def test_underage_cause_is_classified_from_flagged_terms(self):
+        from scripts.measure_safety import classify_underage
+
+        # A tag-only verdict names the tag, not a regex.
+        self.assertEqual(classify_underage(["adult-youth"], set()), "tag-driven")
+        # A real age phrase is attributed by the flagged surface form.
+        self.assertEqual(classify_underage([], {"15 years old"}), "age-phrase")
 
 
 if __name__ == "__main__":

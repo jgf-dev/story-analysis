@@ -19,7 +19,7 @@ from embedding.data_loading import (
     iter_sample_chunks,
 )
 from embedding.search import main
-from embedding.search_engine import ChunkSearchEngine
+from embedding.search_engine import search_chunks
 from embedding.text_encoder import JinaTextEncoder
 from embedding.vector_index import ChunkVectorIndex
 
@@ -287,8 +287,8 @@ def test_engine_encodes_the_query_and_returns_hits(tmp_path):
     )
     encoder = _FakeEncoder(_vector(1))
 
-    engine = ChunkSearchEngine.from_parquet(tmp_path, encoder=encoder)
-    hits = engine.search("a cabin weekend", top_k=1)
+    index = ChunkVectorIndex.from_parquet(tmp_path)
+    hits = search_chunks(index, encoder, "a cabin weekend", top_k=1)
 
     assert encoder.queries == ["a cabin weekend"]
     assert (hits[0].story_id, hits[0].chunk_index) == (202, 1)
@@ -302,7 +302,7 @@ def test_engine_rejects_mismatched_dimensions(tmp_path):
     encoder.dimension = EMBEDDING_DIM - 1
 
     with pytest.raises(ValueError, match="does not match"):
-        ChunkSearchEngine(index, encoder)
+        search_chunks(index, encoder, "anything")
 
 
 def test_committed_sample_has_200_unique_chunks():
@@ -417,10 +417,10 @@ def test_engine_from_sample_indexes_and_searches(tmp_path):
         document_map={"sailing": _vector(0), "camping": _vector(1)},
     )
 
-    engine = ChunkSearchEngine.from_sample(sample, encoder=encoder, batch_size=1)
-    hits = engine.search("a tent weekend", top_k=1)
+    index = ChunkVectorIndex.from_sample(sample, encoder=encoder, batch_size=1)
+    hits = search_chunks(index, encoder, "a tent weekend", top_k=1)
 
-    assert engine.index.size == 2
+    assert index.size == 2
     assert encoder.documents == ["sailing", "camping"]
     assert encoder.queries == ["a tent weekend"]
     assert hits[0].story_id == 202
@@ -514,18 +514,9 @@ def test_cli_reports_a_missing_embedding_directory(tmp_path, capsys):
     assert "does not exist" in capsys.readouterr().err
 
 
-def test_search_facade_reexports_split_modules():
-    from embedding import data_loading, search_engine, text_encoder, vector_index
-
-    assert search_facade.EMBEDDING_DIM == data_loading.EMBEDDING_DIM
-    assert search_facade.EmbeddingBatch is data_loading.EmbeddingBatch
-    assert search_facade.ChunkTextBatch is data_loading.ChunkTextBatch
-    assert search_facade.EmbeddingDataError is data_loading.EmbeddingDataError
-    assert search_facade.iter_embedding_batches is data_loading.iter_embedding_batches
-    assert search_facade.iter_sample_chunks is data_loading.iter_sample_chunks
-    assert search_facade.ChunkVectorIndex is vector_index.ChunkVectorIndex
-    assert search_facade.SearchHit is vector_index.SearchHit
-    assert search_facade.JinaTextEncoder is text_encoder.JinaTextEncoder
-    assert search_facade.DEFAULT_MODEL == text_encoder.DEFAULT_MODEL
-    assert search_facade.TASKS == text_encoder.TASKS
-    assert search_facade.ChunkSearchEngine is search_engine.ChunkSearchEngine
+def test_search_module_exposes_only_its_cli():
+    """The facade is gone: search.py is a CLI, not a 19-name re-export hub."""
+    assert search_facade.__all__ == ["main"]
+    assert not hasattr(search_facade, "ChunkSearchEngine")
+    assert not hasattr(search_facade, "_batch_vectors")
+    assert not hasattr(search_facade, "_parquet_shards")

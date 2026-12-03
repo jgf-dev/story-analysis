@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from typing import Dict, List, Optional, Any
-import json
 
 
 class SafetyVerdict(str, Enum):
@@ -94,6 +93,41 @@ class TTSMetadata:
     pacing_tag: str = "Balanced"
     segment_count: int = 1
     sample_excerpt: str = ""
+
+
+@dataclass(frozen=True)
+class StoryMetrics:
+    """Typed text metrics for one Story.
+
+    Replaces the untyped ``dict[str, Any]`` that used to be relayed through
+    quality scoring, tagging and TTS preparation, so a renamed field fails
+    loudly instead of silently zeroing a quality dimension.
+    """
+    word_count: int
+    char_count: int
+    sentence_count: int
+    paragraph_count: int
+    avg_sentence_len: float
+    dialogue_ratio: float
+    sensory_density: float
+    explicit_density: float
+    ttr: float
+    estimated_audio_min: float
+
+
+@dataclass(frozen=True)
+class StoryAnalysis:
+    """The outcome of profiling one Catalog Row.
+
+    Produced by ``pipeline.catalog_row.analyze_story`` and consumed by every
+    entrypoint, so the per-story chain has one result shape.
+    """
+    clean_text: str
+    metrics: StoryMetrics
+    safety: SafetyAudit
+    quality: QualityBreakdown
+    taxonomy: StoryTaxonomy
+    tts: TTSMetadata
 
 
 @dataclass

@@ -2,6 +2,7 @@ from __future__ import annotations
 import re
 from typing import List, Dict, Set, Any
 from pipeline.schemas import (
+    StoryMetrics,
     StoryTaxonomy,
     HeatLevel,
     AudioDurationTier,
@@ -14,4 +15,4 @@ SETTING_RULES: dict[str, list[Pattern[str]]]
 
 class StoryTaxonomyTagger:
     @classmethod
-    def tag_story(cls, text: str, title: str, raw_tags: List[str], metrics: Dict[str, Any]) -> StoryTaxonomy: ...
+    def tag_story(cls, text: str, title: str, raw_tags: List[str], metrics: StoryMetrics) -> StoryTaxonomy: ...

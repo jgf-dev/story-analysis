@@ -1,0 +1,84 @@
+# Test and lint gate.
+#
+# Neither `pipeline/` nor `insights/` was covered by CI before this workflow:
+# CodeQL scanned the code but nothing executed the test suite, so a green PR
+# meant "no static alerts", not "the tests pass". AGENTS.md requires both a
+# pytest run and a ruff check before a change is called complete.
+#
+# This deliberately does NOT activate the Flox environment. `flox activate`
+# builds the CUDA package set, which needs a GPU-class runner and is currently
+# blocked by an upstream signing-key rotation ("Package 'faiss' is not signed by
+# a trusted key"). Nothing in the test suite needs CUDA: FAISS is exercised
+# through the in-memory index with `faiss-cpu`, and the model-backed paths use
+# fakes. Tests therefore run on a plain CPU interpreter against a pinned
+# requirements file, which keeps the gate fast and independent of the local
+# package set.
+#
+# The runtime dependencies in `pyproject.toml` stay authoritative for real runs;
+# `.github/requirements-ci.txt` mirrors only what the tests import.
+
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest + ruff
+    runs-on: ubuntu-24.04
+    steps:
+      # Actions are pinned to a full commit SHA rather than a mutable tag, so a
+      # compromised or retargeted tag cannot change what runs here.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+      - name: Install Python 3.14
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
+        with:
+          enable-cache: true
+
+      # `--require-hashes` makes pip reject any artifact that does not match
+      # `.github/ci-requirements/lock.txt`, which is a full resolution of
+      # `.github/requirements-ci.txt` with SHA-256 hashes. Without it, a
+      # dependency could change contents or pull in a new transitive package
+      # between runs; with it, a changed artifact fails the job instead.
+      # `--only-binary :all:` forbids sdists, whose build step runs setup code
+      # from the archive; every artifact here is a prebuilt wheel, and the lock
+      # file records the hashes those wheels must match.
+      - name: Install CPU test dependencies
+        run: |
+          uv pip install --system --require-hashes --only-binary :all: \
+            -r .github/ci-requirements/lock.txt
+
+      # ffmpeg is invoked by the audio and video modules. Several tests stub the
+      # call, but having the binary present keeps a stubbed test from passing
+      # for the wrong reason.
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Ruff
+        run: ruff check .
+
+      - name: Pytest
+        run: python -m pytest tests/ -q
+
+      # The suite is the only thing that exercises the ingest and dedup paths,
+      # so a silently-skipped module would look identical to a passing one.
+      - name: Assert the suite actually ran
+        run: |
+          python -m pytest tests/ -q --collect-only > /tmp/collected.txt
+          count=$(grep -c '::' /tmp/collected.txt || true)
+          echo "collected $count tests"
+          test "$count" -ge 180

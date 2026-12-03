@@ -5,9 +5,8 @@ from __future__ import annotations
 import html
 import re
 import unicodedata
-from typing import Any
 
-from pipeline.schemas import SafetyAudit, SafetyVerdict
+from pipeline.schemas import SafetyAudit, SafetyVerdict, StoryMetrics
 
 # Common Usenet, forum, and bulletin board header regexes
 HEADER_PATTERNS = [
@@ -386,27 +385,30 @@ class StoryProfiler:
         return title, author
 
     @classmethod
-    def calculate_text_metrics(cls, text: str, density_scan_chars: int = None) -> dict[str, Any]:
+    def calculate_text_metrics(cls, text: str, density_scan_chars: int = None) -> StoryMetrics:
         """Compute statistical and linguistic metrics for the story.
 
         density_scan_chars: when set, expensive density metrics (dialogue,
         TTR, sensory, explicit) are computed on the first N characters while
         word/char/paragraph/sentence counts stay computed on the full text.
-        Density ratios are length-stable, so this keeps streaming fast.
+
+        Every density ratio divides a windowed count by the *same* window's
+        token count. The dialogue ratio previously divided a windowed dialogue
+        count by the full-text word count, so long stories were under-scored.
         """
         if not text.strip():
-            return {
-                "word_count": 0,
-                "char_count": 0,
-                "sentence_count": 0,
-                "paragraph_count": 0,
-                "avg_sentence_len": 0.0,
-                "dialogue_ratio": 0.0,
-                "sensory_density": 0.0,
-                "explicit_density": 0.0,
-                "ttr": 0.0,
-                "estimated_audio_min": 0.0,
-            }
+            return StoryMetrics(
+                word_count=0,
+                char_count=0,
+                sentence_count=0,
+                paragraph_count=0,
+                avg_sentence_len=0.0,
+                dialogue_ratio=0.0,
+                sensory_density=0.0,
+                explicit_density=0.0,
+                ttr=0.0,
+                estimated_audio_min=0.0,
+            )
 
         paragraphs = [p for p in text.split("\n\n") if p.strip()]
         paragraph_count = len(paragraphs)
@@ -428,39 +430,43 @@ class StoryProfiler:
         else:
             density_text = text
 
+        # Density denominators all come from the scanned window, so truncation
+        # cannot bias a ratio against the full text's length.
+        density_words = re.findall(r"\b\w+(?:'\w+)?\b", density_text.lower())
+        density_token_count = max(len(density_words), 1)
+
         # Dialogue extraction: words enclosed in standard quotes
         dialogue_matches = re.findall(r'["“][^"”]+["”]', density_text)
         dialogue_words = 0
         for d in dialogue_matches:
             dialogue_words += len(re.findall(r"\b\w+\b", d))
-        dialogue_ratio = round(dialogue_words / max(word_count, 1), 3)
+        dialogue_ratio = round(dialogue_words / density_token_count, 3)
 
         # Vocabulary richness: Type-Token Ratio
-        density_words = re.findall(r"\b\w+(?:'\w+)?\b", density_text.lower())
         unique_words = set(density_words)
-        ttr = round(len(unique_words) / max(len(density_words), 1), 3)
+        ttr = round(len(unique_words) / density_token_count, 3)
 
         # Sensory word density
         all_sensory = set().union(*SENSORY_WORDS.values())
         sensory_count = sum(1 for w in density_words if w in all_sensory)
-        sensory_density = round(sensory_count / max(len(density_words), 1), 4)
+        sensory_density = round(sensory_count / density_token_count, 4)
 
         # Explicit / intimacy density
         explicit_count = sum(1 for w in density_words if EXPLICIT_PATTERN.match(w))
-        explicit_density = round(explicit_count / max(len(density_words), 1), 4)
+        explicit_density = round(explicit_count / density_token_count, 4)
 
         # Audio duration estimation (150 words per minute is standard for narrative/erotic audio)
         estimated_audio_min = round(word_count / 150.0, 1)
 
-        return {
-            "word_count": word_count,
-            "char_count": char_count,
-            "sentence_count": sentence_count,
-            "paragraph_count": paragraph_count,
-            "avg_sentence_len": avg_sentence_len,
-            "dialogue_ratio": dialogue_ratio,
-            "sensory_density": sensory_density,
-            "explicit_density": explicit_density,
-            "ttr": ttr,
-            "estimated_audio_min": estimated_audio_min,
-        }
+        return StoryMetrics(
+            word_count=word_count,
+            char_count=char_count,
+            sentence_count=sentence_count,
+            paragraph_count=paragraph_count,
+            avg_sentence_len=avg_sentence_len,
+            dialogue_ratio=dialogue_ratio,
+            sensory_density=sensory_density,
+            explicit_density=explicit_density,
+            ttr=ttr,
+            estimated_audio_min=estimated_audio_min,
+        )

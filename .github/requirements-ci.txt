@@ -1,0 +1,26 @@
+# Test-only dependency set for `.github/workflows/ci.yml`.
+#
+# `pyproject.toml` is authoritative for real runs and requests CUDA builds
+# (`faiss-gpu-cuvs`, `numpy[cuda,gpu]`) that need a GPU runner and a working
+# Flox environment. The test suite does not use them: the FAISS paths are
+# exercised through the in-memory index, and every model-backed path is faked.
+# `faiss-cpu` provides the same Python API for those tests.
+#
+# Keep this list to what the tests import. Verified by running the suite in a
+# clean venv with exactly these pins (195 passed, 26 subtests).
+faiss-cpu==1.16.0
+numpy==2.5.5
+torch==2.15.0
+scipy==1.18.1
+scikit-learn==1.9.1
+transformers==5.25.1
+peft==0.22.0
+accelerate==1.16.0
+pyarrow==26.0.1
+pandas==3.1.2
+flask==3.1.3
+python-dotenv==1.2.4
+edge-tts==7.4.2
+pillow==13.0.0
+pytest==9.2.0
+ruff==0.17.6

@@ -102,6 +102,29 @@ class TTSMetadata:
     def __init__(self, estimated_duration_min: float, recommended_reading_wpm: int = ..., tts_suitability_score: float = ..., dialogue_percentage: float = ..., recommended_voice_profile: str = ..., pacing_tag: str = ..., segment_count: int = ..., sample_excerpt: str = ...) -> None: ...
 
 
+@dataclass(frozen=True)
+class StoryMetrics:
+    word_count: int
+    char_count: int
+    sentence_count: int
+    paragraph_count: int
+    avg_sentence_len: float
+    dialogue_ratio: float
+    sensory_density: float
+    explicit_density: float
+    ttr: float
+    estimated_audio_min: float
+
+
+class StoryAnalysis:
+    clean_text: str
+    metrics: StoryMetrics
+    safety: SafetyAudit
+    quality: QualityBreakdown
+    taxonomy: StoryTaxonomy
+    tts: TTSMetadata
+
+
 @dataclass
 class ProcessedStory:
     id: str

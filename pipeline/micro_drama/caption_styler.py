@@ -4,7 +4,6 @@ Produces high-contrast, platform-compliant ASS and SRT subtitles styled
 for mobile 9:16 vertical viewports within TikTok and Instagram Reels safe zones.
 """
 
-import os
 from typing import List
 from pipeline.micro_drama.models import SubtitleCue
 

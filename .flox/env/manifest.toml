@@ -32,8 +32,8 @@ bun.pkg-path              = "bun"
 ## -------------------------------------------------------------------
 [vars]
 # INTRO_MESSAGE = "It's gettin' Flox in here"
-ES_URL = "https://stories-ec0351.es.us-east4.gcp.elastic.cloud:443"
-#ES_API_KEY = "{ES_API_KEY}"
+# Note: the Elasticsearch cluster that produced data/chunks/ is no longer
+# reachable. That export is a frozen local snapshot; there is no ES_URL to set.
 
 ## Activation Hook ---------------------------------------------------
 ##  ... run by _bash_ shell when you run 'flox activate'.

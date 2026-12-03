@@ -1,3 +1,6 @@
+---
+description: This document establishes baseline safety measurements and evaluates the effectiveness of fixes targeting false-positive triggers in the StoryProfiler audit harness.
+---
 # STO-1247 — Baseline measurements (pre-change)
 
 **Captured**: 2026-10-21, against `HEAD` = `eb85177` (working tree clean).
