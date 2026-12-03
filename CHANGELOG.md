@@ -131,6 +131,22 @@ Entries are grouped by the change types defined in Keep a Changelog:
   number of clusters. Regression tests cover the end-to-end write path and fail
   without both halves of the fix.
 
+- **A short ingest run stored a row count but no byte offset.** The reader
+  tracked its offset, but the only code that persisted it was the periodic
+  `COMMIT_ROWS` commit, so any run that ended earlier — a `--limit` probe, or
+  any import smaller than 600 rows — saved `rows_done` and left `last_offset` at
+  `0`. Every later resume then reread the file from the top. `ingest()` now
+  records the offset it actually reached on exit, and still holds it back when a
+  batch failed (the one invariant `insights/checkpoint.py` documents).
+
+- **`--limit` counted rereads, so a resumed run could process nothing.**
+  The cap compared against rows *read*, and a resumed reader starts at
+  `last_offset` where the first rows are usually already in `seen_ids`. A small
+  limit could therefore be consumed entirely by already-imported rows: resuming
+  a 10-row import with `--limit 5` looked at one known row, stopped, and exited
+  reporting `processed: 0` with exit code 0. The limit now counts rows not yet
+  seen. Regression tests cover both halves and fail without the fix.
+
 - **Rows that belonged to no cluster are repaired (STO-1251 / finding 3).**
   Four rows in the real catalogue carried `is_canonical=0` and `dup_of=NULL`:
   non-canonical, yet pointing at nothing, so no aggregate could see them. All

@@ -301,6 +301,12 @@ class FullCorpusIngester:
                 quote_count = 0
                 batch: list[dict[str, Any]] = []
                 offset = self.last_offset
+                # `limit` counts rows *processed*, not rows read. On a resumed
+                # run the first rows from `last_offset` are usually already in
+                # `seen_ids`; counting them would let the limit be consumed
+                # entirely by rereads, so the run would stop before reaching a
+                # single new row.
+                new_rows = 0
                 while True:
                     line = f.readline()
                     if not line:
@@ -312,12 +318,15 @@ class FullCorpusIngester:
                         row = next(csv.reader(io.StringIO("".join(buf))))
                         buf = []
                         quote_count = 0
-                        batch.append({name: row[i] if i < len(row) else "" for i, name in enumerate(fieldnames)})
+                        parsed = {name: row[i] if i < len(row) else "" for i, name in enumerate(fieldnames)}
+                        batch.append(parsed)
                         self._read_rows += 1
                         offset = f.tell()
-                        if limit and self._read_rows >= limit:
-                            yield batch, offset, True
-                            return
+                        if _catalog_id(parsed) not in self.checkpoint.seen_ids:
+                            new_rows += 1
+                            if limit and new_rows >= limit:
+                                yield batch, offset, True
+                                return
                         if len(batch) >= BATCH_ROWS:
                             yield batch, offset, False
                             batch = []
@@ -337,6 +346,13 @@ class FullCorpusIngester:
                 pool.close()
                 pool.join()
         self.checkpoint.rows_done = self._read_rows
+        # Record the offset the reader actually reached. Without this, a run
+        # that ends before `COMMIT_ROWS` pending rows leaves `last_offset` at
+        # 0 while storing `rows_done`, and every later resume rereads the file
+        # from the top. Only advance on an unblocked run: a failed batch must
+        # keep the checkpoint behind it (see `checkpoint.py`).
+        if not stats["blocked_batches"] and self._cur_offset is not None:
+            self.checkpoint.last_offset = self._cur_offset
         self.checkpoint.save(self.errors.types)
         elected = self._elect_canonicals()
         return self._final_stats(stats, canonical_stats, elected)

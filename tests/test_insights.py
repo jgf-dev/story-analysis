@@ -924,3 +924,59 @@ def test_election_prunes_the_demoted_rows_body(tmp_path):
     assert before == [1, 2], "both eligible members should store a body before election"
     assert canonical == 2
     assert after == [2], f"the demoted body must be pruned, got {after}"
+
+
+def test_short_run_records_its_offset(tmp_path):
+    """A run shorter than COMMIT_ROWS must still record where it stopped.
+
+    Regression: the reader tracked its byte offset, but the only place that
+    stored it was the periodic `COMMIT_ROWS` commit. A run that ended first —
+    a `--limit` probe, or any import smaller than 600 rows — saved `rows_done`
+    and left `last_offset` at 0, so the next run reread from the top.
+    """
+    rows = [(f"S{i}", f"{DISTINCT} marker{i}", "athletics", "1995-01-01") for i in range(6)]
+    csv_path = tmp_path / "short.csv"
+    _write_csv(csv_path, rows)
+    db = str(tmp_path / "short.sqlite")
+
+    FullCorpusIngester(db).ingest(str(csv_path), limit=3, workers=1)
+
+    conn = sqlite3.connect(db)
+    try:
+        state = json.loads(conn.execute("SELECT value FROM meta WHERE key='ingest_state'").fetchone()[0])
+        stored = conn.execute("SELECT count(*) FROM stories").fetchone()[0]
+    finally:
+        conn.close()
+
+    assert stored == 3
+    assert state["last_offset"] > 0, "a short run must record its byte offset"
+
+
+def test_resume_with_limit_counts_new_rows_not_rereads(tmp_path):
+    """`--limit` must mean "new rows", so a resumed run reaches new data.
+
+    Regression: the limit counted rows *read*. A resumed run rereads from
+    `last_offset` before reaching anything new, so a small limit could be
+    exhausted entirely by already-imported rows and the run would exit having
+    processed nothing.
+    """
+    rows = [(f"S{i}", f"{DISTINCT} marker{i}", "athletics", "1995-01-01") for i in range(12)]
+    csv_path = tmp_path / "resume.csv"
+    _write_csv(csv_path, rows)
+    db = str(tmp_path / "resume.sqlite")
+
+    first = FullCorpusIngester(db).ingest(str(csv_path), limit=4, workers=1)
+    assert first["rows_done"] == 4
+
+    # Resume: the reader starts at the stored offset, so there is nothing to
+    # reread here; the limit must still deliver four *new* rows.
+    second = FullCorpusIngester(db).ingest(str(csv_path), limit=4, workers=1)
+
+    conn = sqlite3.connect(db)
+    try:
+        stored = conn.execute("SELECT count(*) FROM stories").fetchone()[0]
+    finally:
+        conn.close()
+
+    assert second["processed"] == 4, f"expected 4 new rows, got {second['processed']}"
+    assert stored == 8
